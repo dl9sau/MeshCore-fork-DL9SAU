@@ -3,9 +3,11 @@
 #include "ESP32Board.h"
 #include <target.h>
 
-// DL9SAU 2026-06-16: Compile-Gate erweitert. Vorher war OTA nur fuer
-// Repeater/Room-Server (ADMIN_PASSWORD-Build). Companion-Radio darf
-// ueber ENABLE_WIFI_OTA opt-in. DISABLE_WIFI_OTA ueberstimmt beides.
+// The RTC backup of ESP32RTCClock, declared in ESP32Board.h.
+RTC_NOINIT_ATTR uint32_t _rtc_backup_time;
+RTC_NOINIT_ATTR uint32_t _rtc_backup_magic;
+
+// DL9SAU 2026-06-16: OTA auch fuer Companion opt-in (ENABLE_WIFI_OTA).
 #if !defined(DISABLE_WIFI_OTA) && (defined(ADMIN_PASSWORD) || defined(ENABLE_WIFI_OTA))
 #include <WiFi.h>
 #include <AsyncTCP.h>
@@ -176,11 +178,13 @@ void ESP32Board::enterDeepSleep(uint32_t secs) {
   radio_driver.powerOff();
 
   // Keep LoRa inactive during deepsleep
+#ifdef P_LORA_NSS
   digitalWrite(P_LORA_NSS, HIGH);
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6)
   gpio_hold_en((gpio_num_t)P_LORA_NSS);
 #else
   rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
+#endif
 #endif
 
   // Power off GPS if any

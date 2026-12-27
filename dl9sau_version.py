@@ -2,9 +2,13 @@
 PlatformIO pre-build script: stamp the companion_radio firmware with the
 current git short-hash and today's build date.
 
-  FIRMWARE_VERSION       -> "v15-DL9SAU-<8charhash>"   (fits 20-byte wire field)
+  FIRMWARE_VERSION       -> "<base>-DL9SAU.gXXX"        (fits 20-byte wire field)
   FIRMWARE_BUILD_DATE    -> "DD Mon YYYY"               (fits 12-byte wire field)
   FIRMWARE_BUILD_TIME    -> "HH:MM"                     (CLI-only display)
+
+<base> comes from examples/companion_radio/MyMesh.h (same single source of
+truth as build.sh), so an upstream version bump does not require editing
+this file again.
 
 If the build is run outside a git checkout the hash falls back to "nogit"
 so the firmware still has a deterministic version string.
@@ -14,8 +18,23 @@ MyMesh.h keeps the source-default as a fallback for builds that do not
 include this script.
 """
 Import("env")
+import os
+import re
 import subprocess
 from datetime import datetime
+
+
+def _base_version(repo_dir):
+    """Read FIRMWARE_VERSION default from MyMesh.h (like build.sh does)."""
+    try:
+        path = os.path.join(repo_dir, "examples", "companion_radio", "MyMesh.h")
+        with open(path, "r") as f:
+            m = re.search(r'#define\s+FIRMWARE_VERSION\s+"([^"]+)"', f.read())
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "v1.19.0-DL9SAU"
 
 
 def _git_short_hash(repo_dir):

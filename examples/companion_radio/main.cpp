@@ -208,6 +208,12 @@ static void maintainWatchdog() {
   }
 }
 
+
+#if defined(ENABLE_WIFI_INTERFACE) && defined(ENABLE_ESP_MDNS)
+#define HAS_ESP_MDNS
+#include <ESPmDNS.h>
+#endif
+
 // Believe it or not, this std C function is busted on some platforms!
 static uint32_t _atoi(const char* sp) {
   uint32_t n = 0;
@@ -232,19 +238,38 @@ MultiSerialInterface interface_manager;
     // include nrf52 bluetooth interface
     #include <helpers/nrf52/SerialBLEInterface.h>
     SerialBLEInterface bluetooth_interface;
+  #elif defined(RP2040_PLATFORM)
+    // include rp2040 (Pico W / CYW43) bluetooth interface
+    #include <helpers/rp2040/SerialBLEInterface.h>
+    SerialBLEInterface bluetooth_interface;
   #else
     #error "SerialBLEInterface is not defined for this platform"
   #endif
 #endif
 
 // include wifi interface
-#ifdef WIFI_SSID
+#ifdef ENABLE_WIFI_INTERFACE
+  #ifndef WIFI_SSID
+    #define WIFI_SSID ""
+  #endif
+  #ifndef WIFI_PWD
+    #define WIFI_PWD ""
+  #endif
   #ifndef TCP_PORT
     #define TCP_PORT 5000
   #endif
-  #ifdef ESP32
-    // include esp32 wifi interface
-    #include <helpers/esp32/SerialWifiInterface.h>
+  #ifndef WIFI_RETRY_INTERVAL
+    #if defined(RP2040_PLATFORM)
+      #define WIFI_RETRY_INTERVAL 30000   // each attempt blocks loop(), so retry less often
+    #else
+      #define WIFI_RETRY_INTERVAL 10000   // millis between reconnect attempts
+    #endif
+  #endif
+  #ifndef WIFI_RETRY_TIMEOUT
+    #define WIFI_RETRY_TIMEOUT 5000     // RP2040: cap on how long one join may block loop()
+  #endif
+  #if defined(ESP32) || defined(RP2040_PLATFORM)
+    #include <helpers/wifi/SerialWifiInterface.h>
     SerialWifiInterface wifi_interface;
   #else
     #error "SerialWifiInterface is not defined for this platform"
@@ -294,18 +319,9 @@ MultiSerialInterface interface_manager;
 #endif
 
 /* GLOBAL OBJECTS */
-#ifdef DISPLAY_CLASS
-  #include "UITask.h"
-  UITask ui_task(&board, &interface_manager);
-#endif
-
 StdRNG fast_rng;
 SimpleMeshTables tables;
-MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store
-   #ifdef DISPLAY_CLASS
-      , &ui_task
-   #endif
-);
+MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store);
 
 /* END GLOBAL OBJECTS */
 
@@ -314,9 +330,17 @@ void halt() {
 }
 
 /* WIFI RECONNECT TRACKERS */
-#if defined(ESP32) && defined(WIFI_SSID)
+#ifdef ENABLE_WIFI_INTERFACE
   bool wifi_needs_reconnect = false;
   unsigned long last_wifi_reconnect_attempt = 0;
+  char wifi_ssid[33] = WIFI_SSID;   // replaced by stored prefs at boot, if set
+  char wifi_pwd[64] = WIFI_PWD;
+  bool wifi_was_connected = false;
+  bool wifi_enabled = false;   // set at boot from prefs; false also when the effective SSID is blank
+#endif
+
+#if defined(DISPLAY_CLASS) && defined(EINK_REFRESH_LOOP)
+static void loopDuringDisplayRefresh();
 #endif
 
 // DL9SAU 2026-06-16 OTA: Boot-Mode-Flag (RAM-only). Wird in setup()
@@ -333,23 +357,35 @@ static bool g_ota_boot_mode = false;
 // erreicht wird -- USB-CDC kommt manchmal nicht zustande aber LED
 // koennen wir auch ohne Host sehen. Plus: Trace-Marker nach jedem
 // Setup-Schritt. Build mit -D NRF52_BOOT_TRACE aktivieren.
-#if defined(NRF52_PLATFORM) && defined(NRF52_BOOT_TRACE)
+#if defined(NRF52_PLATFORM) && (defined(NRF52_BOOT_TRACE) || defined(NRF52_BOOT_LED_ONLY))
 static void diag_led_pulse(int count) {
   pinMode(LED_PIN, OUTPUT);
+#if defined(NRF52_BOOT_LED_ONLY) && !defined(NRF52_BOOT_TRACE)
+  // Nur-LED-Diagnose: langsam und deutlich sichtbar (10 s), damit man
+  // sehen kann, dass setup() erreicht wurde -- auch ohne Serial.
+  for (int i = 0; i < 10; i++) {
+    digitalWrite(LED_PIN, HIGH); delay(600);
+    digitalWrite(LED_PIN, LOW);  delay(400);
+  }
+#else
   for (int i = 0; i < count; i++) {
     digitalWrite(LED_PIN, HIGH); delay(80);
     digitalWrite(LED_PIN, LOW);  delay(120);
   }
+#endif
 }
+ #define DIAG_LED(n)  diag_led_pulse(n)
+#else
+ #define DIAG_LED(n)
+#endif
+#if defined(NRF52_PLATFORM) && defined(NRF52_BOOT_TRACE)
 static void diag_marker(const char* m) {
   Serial.print("\r\n# [T1000-E diag] ");
   Serial.println(m);
   Serial.flush();
 }
- #define DIAG_LED(n)  diag_led_pulse(n)
  #define DIAG_MARK(s) diag_marker(s)
 #else
- #define DIAG_LED(n)
  #define DIAG_MARK(s)
 #endif
 
@@ -499,6 +535,23 @@ void setup() {
   #endif
   DIAG_MARK("M9 pre store.begin");
   store.begin();
+#if defined(NRF52_PLATFORM) && defined(NRF52_RESCUE_RESET_PREFS)
+  // One-shot rescue: corrupt /new_prefs (wrong layout / garbage bytes) makes
+  // BLE (bluetooth_active) and CLI (serial_cli_persist_on) appear off.
+  // Rename instead of delete: littlefs rename is atomic and the old file
+  // survives as evidence. loadPrefs() then finds nothing -> clean defaults.
+  {
+    const char* names[2] = { "/new_prefs", "/node_prefs" };
+    for (int i = 0; i < 2; i++) {
+      if (store.fileExists(names[i])) {
+        char dst[40];
+        snprintf(dst, sizeof(dst), "%s.corrupt", names[i]);
+        DIAG_MARK((String("RESCUE: rename ") + names[i] + " -> " + dst).c_str());
+        store.renameFile(names[i], dst);
+      }
+    }
+  }
+#endif
   // DL9SAU 2026-07-14 (Stufe 2): FRUEHER Shutdown-Check -- nach store.begin
   // (Sentinel-Datei lesbar), VOR the_mesh.begin/BLE/Kontakten. Entscheidet aus
   // dem Hint in /shutdown_pending (kein Prefs-Parse) ob wir aus bleiben (billiger
@@ -517,13 +570,7 @@ void setup() {
 #elif defined(RP2040_PLATFORM)
   LittleFS.begin();
   store.begin();
-  the_mesh.begin(
-    #ifdef DISPLAY_CLASS
-        disp != NULL
-    #else
-        false
-    #endif
-  );
+  the_mesh.begin();
 #elif defined(ESP32)
   SPIFFS.begin(true);
   store.begin();
@@ -578,6 +625,25 @@ void setup() {
   // Ersetzt das fruehere pro-FS-Zweig serial_interface. Unsere Boot-Anpassungen
   // (OTA-Skip, DIAG-Marker, NRF52-Power-Wake) sind hier eingewoben.
 
+#ifdef BLE_PIN_CODE // 123456 by default
+  if (the_mesh.getNodePrefs()->ble_pin == 0) {
+#ifdef DISPLAY_CLASS
+    if (disp != NULL && BLE_PIN_CODE == 123456) {
+      StdRNG rng;
+      the_mesh.setBLEPin(rng.nextInt(100000, 999999)); // random pin each session
+    } else {
+      the_mesh.setBLEPin(BLE_PIN_CODE); // otherwise static pin
+    }
+#else
+    the_mesh.setBLEPin(BLE_PIN_CODE); // otherwise static pin
+#endif
+  } else {
+    the_mesh.setBLEPin(the_mesh.getNodePrefs()->ble_pin);
+  }
+#else
+  the_mesh.setBLEPin(0);
+#endif
+
 // add bluetooth interface
 #if defined(BLE_PIN_CODE)
   // DL9SAU 2026-06-16 OTA Plan A: BLE-Stack-Init nur wenn KEIN OTA-Boot-Mode
@@ -585,30 +651,75 @@ void setup() {
   // non-ESP-Plattformen immer false -> Guard ist dort transparent.
   if (!g_ota_boot_mode) {
     DIAG_MARK("M12 pre bluetooth_interface.begin");
-    bluetooth_interface.begin(BLE_NAME_PREFIX, the_mesh.getNodePrefs()->node_name, the_mesh.getBLEPin());
+    char *prefix = BLE_NAME_PREFIX;
+    char *ble_name = the_mesh.getNodePrefs()->node_name;
+    if (the_mesh.getNodePrefs()->ble_name[0]) {
+      prefix = "";
+      ble_name = the_mesh.getNodePrefs()->ble_name;
+    }
+#if defined(NRF52_PLATFORM) && defined(NRF52_FORCE_DEFAULT_BLE_NAME)
+    // Diagnostic: ignore possibly-corrupt prefs ble_name/node_name so the
+    // device is visible in the app with a known name. RAM-only override.
+    // Validate the WHOLE string (not just first char): corrupt prefs can have
+    // printable first bytes followed by garbage/embedded NUL.
+    bool name_ok = ble_name[0] != 0;
+    for (const char* p = ble_name; *p && name_ok; p++) {
+      uint8_t c = (uint8_t)*p;
+      if (c < 0x20 || c > 0x7E) name_ok = false;
+    }
+    if (!name_ok) {
+      prefix = BLE_NAME_PREFIX;
+      ble_name = (char *)"T1000E-RESCUE";
+    }
+#endif
+    bluetooth_interface.begin((const char *) prefix, ble_name, the_mesh.getBLEPin());
     interface_manager.addInterface(InterfaceType::Bluetooth, &bluetooth_interface);
     DIAG_MARK("M13 post bluetooth_interface.begin");
   }
 #endif
 
 // add wifi interface
-#ifdef WIFI_SSID
-  board.setInhibitSleep(true);   // prevent sleep when WiFi is active
-  WiFi.setAutoReconnect(true);
+#ifdef ENABLE_WIFI_INTERFACE
+  // use wifi ssid and password from prefs if ssid is not empty, otherwise use the build flag defaults
+  if (the_mesh.getNodePrefs()->wifi_ssid[0]) {
+    strcpy(wifi_ssid, the_mesh.getNodePrefs()->wifi_ssid);
+    strcpy(wifi_pwd, the_mesh.getNodePrefs()->wifi_pwd);
+  }
+  // only start wifi if enabled and ssid is not empty
+  wifi_enabled = the_mesh.getNodePrefs()->wifi_enabled;
+  if (wifi_enabled && wifi_ssid[0]) {
+#if defined(ESP32)
+    board.setInhibitSleep(true);   // prevent sleep when WiFi is active
+    WiFi.setAutoReconnect(true);
 
-  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info){
-      if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-          WIFI_DEBUG_PRINTLN("WiFi disconnected. Flagging for reconnect...");
-          wifi_needs_reconnect = true;
-      } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
-          WIFI_DEBUG_PRINTLN("WiFi connected successfully!");
-          wifi_needs_reconnect = false;
-      }
-  });
+    WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info){
+        if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+            WIFI_DEBUG_PRINTLN("WiFi disconnected (reason=%s). Flagging for reconnect...",
+              WiFi.disconnectReasonName((wifi_err_reason_t)info.wifi_sta_disconnected.reason));
+            wifi_needs_reconnect = true;
+        } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+            WIFI_DEBUG_PRINTLN("WiFi connected successfully!");
+            wifi_needs_reconnect = false;
+        }
+    });
+#endif
 
-  WiFi.begin(WIFI_SSID, WIFI_PWD);
-  wifi_interface.begin(TCP_PORT);
-  interface_manager.addInterface(InterfaceType::WiFi, &wifi_interface);
+    WIFI_DEBUG_PRINTLN("connecting to %s", wifi_ssid);
+
+#if defined(RP2040_PLATFORM)
+    // the join itself blocks inside the core (CYW43::begin busy-waits for the
+    // association), so every attempt stalls the mesh loop. beginNoBlock() only skips the
+    // extra DHCP wait. Give the first connect a full window, then bound the retries below.
+    WiFi.beginNoBlock(wifi_ssid, wifi_pwd);
+    last_wifi_reconnect_attempt = millis();   // let DHCP finish before the poll can retry
+#else
+    WiFi.begin(wifi_ssid, wifi_pwd);
+#endif
+    wifi_interface.begin(TCP_PORT);
+    interface_manager.addInterface(InterfaceType::WiFi, &wifi_interface);
+  } else {
+    WIFI_DEBUG_PRINTLN("wifi disabled");
+  }
 #endif
 
 // add usb interface
@@ -623,6 +734,36 @@ void setup() {
   interface_manager.addInterface(InterfaceType::Ethernet, &ethernet_interface);
 #endif
 
+#ifdef HAS_ESP_MDNS
+  const char* nodeName = the_mesh.getNodeName();
+
+  // "meshcore_" prefix + sanitized node name, capped at 63 chars (max DNS label length)
+  char mdnsName[64];
+  const size_t prefixLen = snprintf(mdnsName, sizeof(mdnsName), "meshcore_");
+  size_t pos = prefixLen;
+  for (size_t i = 0; nodeName[i] != '\0' && pos < sizeof(mdnsName) - 1; ++i) {
+    const char c = nodeName[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_') {
+      mdnsName[pos++] = c;
+    }
+  }
+  mdnsName[pos] = '\0';
+
+  if (!MDNS.begin(mdnsName)) {
+    WIFI_DEBUG_PRINTLN("mDNS failed to start!");
+  } else {
+    MDNS.addService("meshcore", "tcp", TCP_PORT);
+    MDNS.addServiceTxt("meshcore", "tcp", "node-name", nodeName);
+    MDNS.addServiceTxt("meshcore", "tcp", "firmware-version", FIRMWARE_VERSION);
+    char protocol[12];
+    snprintf(protocol, sizeof(protocol), "%d", (int)FIRMWARE_VER_CODE);
+    MDNS.addServiceTxt("meshcore", "tcp", "protocol-version", (const char*)protocol);
+    MDNS.addServiceTxt("meshcore", "tcp", "build-date", __DATE__);
+    MDNS.addServiceTxt("meshcore", "tcp", "build-time", __TIME__);
+  }
+#endif
+
 // add hardware serial interface
 #if defined(SERIAL_RX)
   companion_serial.setPins(SERIAL_RX, SERIAL_TX);
@@ -634,6 +775,7 @@ void setup() {
   DIAG_MARK("M14 pre the_mesh.startInterface");
   the_mesh.startInterface(interface_manager);
   DIAG_MARK("M15 post the_mesh.startInterface");
+  DIAG_MARK("M16 pre configureBatteryWake");
 
   // DL9SAU 2026-08-14 (USB-CDC Zwei-Leser-Konflikt, Stufe 1): startInterface()
   // -> interface_manager.enable() enabled ALLE Sub-Interfaces, also auch den
@@ -661,14 +803,19 @@ void setup() {
   // applyShutdownPendingCheck, damit der Wake vor einem evtl. Re-Sleep armiert
   // ist. No-op ohne NRF52_POWER_MANAGEMENT / chemistry=none.
   the_mesh.configureBatteryWake();
+  DIAG_MARK("M16b post configureBatteryWake");
   // DL9SAU 2026-06-20: shutdown_pending-Check NACH BLE-Init -- Bluefruit aktiv
   // = SoftDevice up = USB-PHY hat VBUS-Detect enabled (isExternalPowered()
   // stable). board.powerOff() -> sd_power_system_off() ist jetzt funktional
   // (vorher kein SD -> Error-Return -> Pref wurde irrtuemlich gecleart).
+  DIAG_MARK("M17 pre applyShutdownPendingCheck");
   the_mesh.applyShutdownPendingCheck();
+  DIAG_MARK("M18 post applyShutdownPendingCheck");
 #endif
 
+  DIAG_MARK("M19 pre sensors.begin");
   sensors.begin();
+  DIAG_MARK("M20 post sensors.begin");
 
   // 2026-07-05: Reset-Reason wurde jetzt ganz vorne (nach Serial.begin)
   // gelesen; bootLogAppend() ruft MyMesh::begin() intern auf, VOR dem
@@ -678,11 +825,31 @@ void setup() {
   the_mesh.applyGpsPrefs();
 #endif
 
-#ifdef DISPLAY_CLASS
-  ui_task.begin(disp, &sensors, the_mesh.getNodePrefs());  // still want to pass this in as dependency, as prefs might be moved
+#if defined(NRF52_PLATFORM) && defined(NRF52_FORCE_DEFAULT_BLE_NAME)
+  // Diagnostic (RAM-only): corrupt prefs can leave enable-flags at 0:
+  //   bluetooth_active        == 0 -> manageBlePower() disables BLE on the
+  //                                  first loop() tick after startInterface()
+  //   serial_cli_persist_on   == 0 -> serialCliLoop() returns immediately,
+  //                                  so USB console looks dead (no prompt).
+  // Force both on for this rescue build so the device is reachable.
+  the_mesh.getNodePrefs()->bluetooth_active      = 0x20;  // always-on bit
+  the_mesh.getNodePrefs()->serial_cli_persist_on = 1;
 #endif
 
+#ifdef DISPLAY_CLASS
+  DIAG_MARK("M21 pre ui_task.begin");
+  ui_task.begin(disp, &sensors, the_mesh.getNodePrefs(), &interface_manager, &the_mesh, the_mesh.getBLEPin(), FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
+  the_mesh.setUI(&ui_task);   // DL9SAU: direkte UI-Callbacks (Buzzer/Shutdown/Display)
+  the_mesh.setListener(&ui_task);
+#ifdef EINK_REFRESH_LOOP
+  if (disp != NULL) disp->setBusyHook(loopDuringDisplayRefresh);
+#endif
+  DIAG_MARK("M22 post ui_task.begin");
+#endif
+
+  DIAG_MARK("M23 pre board.onBootComplete");
   board.onBootComplete();
+  DIAG_MARK("M24 post board.onBootComplete");
 
 #ifdef ESP_PLATFORM
   // DL9SAU 2026-06-16 OTA Plan A: Im OTA-Boot-Mode direkt nach
@@ -716,7 +883,31 @@ void setup() {
   }
 }
 
+// Work that must keep running even while the UI is blocked (e.g. by an e-ink refresh).
+// Called from loop() and from the display busy hook, so both always run the same set.
+static void loopCore() {
+  the_mesh.loop();
+  interface_manager.loop();
+  sensors.loop();
+}
+
+#if defined(DISPLAY_CLASS) && defined(EINK_REFRESH_LOOP)
+// Runs from inside the e-ink busy wait, so radio/BLE/sensors keep going during a panel refresh.
+// Must not touch the display: UI listener callbacks only update state and schedule the next frame.
+static void loopDuringDisplayRefresh() {
+  static bool active = false;
+  if (active) return;
+  active = true;
+  loopCore();
+  active = false;
+}
+#endif
+
 void loop() {
+#if defined(NRF52_PLATFORM) && defined(NRF52_BOOT_TRACE)
+  static bool _m25_once = false;
+  if (!_m25_once) { _m25_once = true; DIAG_MARK("M25 first loop entry"); }
+#endif
   petWatchdog();   // No-op wenn nicht ACTIVE
 #ifdef ESP_PLATFORM
   // DL9SAU 2026-06-16 OTA Plan A: im OTA-Boot-Mode KEIN the_mesh.loop()
@@ -730,13 +921,12 @@ void loop() {
     return;
   }
 #endif
-  the_mesh.loop();
-  interface_manager.loop();
-  sensors.loop();
+  loopCore();
 #ifdef DISPLAY_CLASS
   ui_task.loop();
 #endif
   rtc_clock.tick();
+  board.loop();
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
 #endif
@@ -757,13 +947,34 @@ void loop() {
     // Wake. Siehe Wunschliste 86 mit Update-Eintrag.
   }
 
-#if defined(ESP32) && defined(WIFI_SSID)
-  // Safely attempt to reconnect every 10 seconds if flagged
-  if (wifi_needs_reconnect && (millis() - last_wifi_reconnect_attempt > 10000)) {
-    WIFI_DEBUG_PRINTLN("Attempting manual WiFi reconnect...");
-    WiFi.disconnect();
-    WiFi.reconnect();
-    last_wifi_reconnect_attempt = millis();
+#ifdef ENABLE_WIFI_INTERFACE
+  if (wifi_enabled) {
+    // RP2040 has no WiFi event callbacks, so poll the link state instead
+  #if defined(RP2040_PLATFORM)
+      wifi_needs_reconnect = (WiFi.status() != WL_CONNECTED);
+      if (wifi_was_connected == wifi_needs_reconnect) {   // link state changed
+        wifi_was_connected = !wifi_needs_reconnect;
+        if (wifi_was_connected) {
+          WIFI_DEBUG_PRINTLN("connected, listening on %s:%d", WiFi.localIP().toString().c_str(), TCP_PORT);
+        } else {
+          WIFI_DEBUG_PRINTLN("link lost");
+        }
+      }
+  #endif
+
+    // Safely attempt to reconnect if flagged. On RP2040 each attempt blocks the mesh loop
+    // for up to WIFI_RETRY_TIMEOUT, so retry less often and cap how long a join may stall.
+    if (wifi_needs_reconnect && (millis() - last_wifi_reconnect_attempt > WIFI_RETRY_INTERVAL)) {
+      WIFI_DEBUG_PRINTLN("Attempting manual WiFi reconnect to %s (status %d)...", wifi_ssid, WiFi.status());
+    #if defined(RP2040_PLATFORM)
+        WiFi.setTimeout(WIFI_RETRY_TIMEOUT);
+        WiFi.beginNoBlock(wifi_ssid, wifi_pwd);   // no reconnect() on this platform
+    #else
+        WiFi.disconnect();
+        WiFi.reconnect();
+    #endif
+      last_wifi_reconnect_attempt = millis();
+    }
   }
 #endif
 }

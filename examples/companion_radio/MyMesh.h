@@ -2,17 +2,17 @@
 
 #include <Arduino.h>
 #include <Mesh.h>
-#include "AbstractUITask.h"
+#include <helpers/ui/AbstractUITask.h>
 
 /*------------ Frame Protocol --------------*/
-#define FIRMWARE_VER_CODE 13
+#define FIRMWARE_VER_CODE 14
 
 #ifndef FIRMWARE_BUILD_DATE
-#define FIRMWARE_BUILD_DATE "9 Aug 2026"
+#define FIRMWARE_BUILD_DATE "3 Dec 2026"
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "v1.17.1-DL9SAU"
+#define FIRMWARE_VERSION "v1.19.0-DL9SAU"
 #endif
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
@@ -24,7 +24,7 @@
 #endif
 
 #include "DataStore.h"
-#include "NodePrefs.h"
+#include <helpers/CompanionNodePrefs.h>
 
 #include <RTClib.h>
 #include <helpers/ArduinoHelpers.h>
@@ -91,6 +91,7 @@
 
 #include <helpers/BaseChatMesh.h>
 #include <helpers/TransportKeyStore.h>
+#include <helpers/MeshEventListener.h>
 
 // Region table (community-maintained, scraped at build time by dl9sau_regions.py).
 // Only available for builds that include that pre-build script (currently the
@@ -378,24 +379,27 @@ struct HeardEntry {
 
 class MyMesh : public BaseChatMesh, public DataStoreHost {
 public:
-  MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store, AbstractUITask* ui=NULL);
+  MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store);
 
-  void begin(bool has_display);
+  void begin(bool has_display = false);
   void startInterface(BaseSerialInterface &serial);
+  void setListener(MeshEventListener* listener) { _listener = listener; }
+  // DL9SAU: Fork-UI weiterhin direkt ansprechen (Buzzer/Shutdown/Display).
+  void setUI(AbstractUITask* ui) { _ui = ui; }
 
   const char *getNodeName();
   NodePrefs *getNodePrefs();
   uint32_t getBLEPin();
+  void setBLEPin(uint32_t active_pin);
 
   void loop();
   void handleCmdFrame(size_t len);
   bool advert();
-  void enterCLIRescue();
   // DL9SAU 2026-07-12: Button-Long-Press-Gate. true = Shutdown erlaubt.
   // Bei Sperre (button_press_allow_shutdown==0) Serial-Log + $companion-Meldung.
   bool requestButtonShutdown();
 
-  int  getRecentlyHeard(AdvertPath dest[], int max_num);
+  void enterCLIRescue() override;
 
 protected:
   float getAirtimeBudgetFactor() const override;
@@ -537,6 +541,8 @@ protected:
                      const char *text) override;
   void onCommandDataRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
                          const char *text) override;
+  void onCLICommandRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
+                         const char *text, char* reply) override;
   void onSignedMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
                            const uint8_t *sender_prefix, const char *text) override;
   void onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint32_t timestamp,
@@ -612,6 +618,7 @@ protected:
   }
 
 public:
+  // DL9SAU: keep legacy savePrefs (DataStore persists lat/lon separately).
   void savePrefs() {
     _store->savePrefs(_prefs, sensors.node_lat, sensors.node_lon);
   }
@@ -650,44 +657,23 @@ public:
 #endif
 
   // Wunschliste 53 Phase 7 (2026-06-14): Boot-Log Public-API.
-  // /boot_log.txt in LittleFS, Ring-Buffer 10 Eintraege, plain-text.
-  // Eintrags-Schema: "<unixsec> <cause>[ uptime=<dur>]\n"
-  //   - unixsec aus rtc_clock zur Schreibzeit (kommt aus rtc_persist
-  //     +- 10min beim Boot, exakt nach App-Sync)
-  //   - cause aus _last_reset_reason (COLD/WARM/WDT/PANIC/...)
-  //   - uptime aus _last_session_uptime_ms (rtc_persist piggyback);
-  //     bei COLD ohne, weil Power-Cycle das uptime-tracking resettet.
-  // CLI: 'log read|clear', 'log dest <usb|channel> <on|off>',
-  //      'log' allein -> Status.
-  void          bootLogAppend();         // Boot-Time: Eintrag fuer
-                                         //  jetzigen Boot
-  // Pre-Reboot-Eintrag mit exakter Uptime. cause default "WARM(cli)"
-  // fuer reboot-CLI, "LORA-DEAD" fuer Stage 9 SPI-Liveness-Trigger.
+  void          bootLogAppend();         // Boot-Time: Eintrag fuer jetzigen Boot
   void          bootLogWritePreReboot(const char* cause = "WARM(cli)");
   void          bootLogPrint();          // CLI 'log read'
   void          bootLogClear();          // CLI 'log clear'
-  // DL9SAU 2026-06-20: Boot-Phase Check fuer shutdown_pending Pref.
-  // Wenn Pref=1 UND USB nicht stable an -> board.powerOff (no return).
-  // Public, weil aus main.cpp setup() aufgerufen (nach serial_interface.begin).
   void          applyShutdownPendingCheck();
-  // DL9SAU 2026-07-14 (Stufe 2): FRUEHER Check -- nach store.begin, VOR
-  // the_mesh.begin/BLE. Faengt den EXPLIZITEN Shutdown billig ab (Re-Sleep ohne
-  // BLE/Kontakte-Flackern). Braucht KEINE Prefs (die kommen erst in
-  // the_mesh.begin). usb_loss/batt_low laufen weiter zum spaeten Check.
   void          earlyShutdownCheck();
-  // DL9SAU 2026-07-12 (Power Weg A): HW-Comparator (LPCOMP+VBUS) mit der
-  // effektiven Recovery-Schwelle armieren. Public -- aus main.cpp setup()
-  // (nach the_mesh.begin) UND aus dem 'set batt_min_mv_boot'-Handler.
   void          configureBatteryWake();
 
 #if ENV_INCLUDE_GPS == 1
   void applyGpsPrefs() {
-    sensors.setSettingValue("gps", _prefs.gps_enabled ? "1" : "0");
-    if (_prefs.gps_interval > 0) {
-      char interval_str[12];  // Max: 24 hours = 86400 seconds (5 digits + null)
-      sprintf(interval_str, "%u", _prefs.gps_interval);
-      sensors.setSettingValue("gps_interval", interval_str);
+    if (_prefs.gps_interval > 0 &&
+        sensors.getSettingByKey("gps_interval") != nullptr) {
+      char interval[11];
+      snprintf(interval, sizeof(interval), "%lu", (unsigned long)_prefs.gps_interval);
+      sensors.setSettingValue("gps_interval", interval);
     }
+    _prefs.getGpsPrefs()->apply(sensors);
   }
 #endif
 
@@ -715,6 +701,7 @@ private:
   }
 
   void checkCLIRescueCmd();
+  bool handleCommand(const char* text, uint32_t sender_timestamp, char* reply);
   void checkSerialInterface();
   bool isValidClientRepeatFreq(uint32_t f_khz, uint32_t bw_hz) const;
   // client_repeat_force-Authcode pruefen. 0=ok, 1=falsch, 2=Uhr nicht gestellt.
@@ -1419,6 +1406,7 @@ private:
   bool dropCoalesceByConfirm(bool is_dm, uint32_t confirm_key);
   BaseSerialInterface *_serial;
   AbstractUITask* _ui;
+  MeshEventListener* _listener;
 
   ContactsIterator _iter;
   uint32_t _iter_filter_since;
@@ -1428,6 +1416,7 @@ private:
   bool _cli_rescue;
   bool send_unscoped;   // force un-scoped flood (instead of using send_scope)
   char cli_command[80];
+  char reply_buf[166];
   uint8_t app_target_ver;
   uint8_t *sign_data;
   uint32_t sign_data_len;
