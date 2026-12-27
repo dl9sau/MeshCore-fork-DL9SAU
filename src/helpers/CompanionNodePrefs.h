@@ -11,12 +11,41 @@
 // und kein Konflikt mit 0xFF (potentielles "uninitialisiert"-Pattern).
 #define FLOOD_MAX_INFRA_FOLLOW   254
 
-// Sentinel-Wert fuer channel_hops_cap / flood_max_unknown_chan:
+// Sentinel-Werte fuer channel_hops_cap / flood_max_unknown_chan:
 // "off" = kein per-channel-Cap, es greift flood_max. 0 ist KEIN
-// Sentinel sondern bedeutet explizit "nicht repeaten". Werte 1..flood_max
+// Sentinel sondern bedeutet explizit "nicht repeaten". Werte 1..63
 // sind explizite Caps. Same numeric als FLOOD_MAX_INFRA_FOLLOW; semantisch
 // gleich (= "kein extra Cap"), zur Konsistenz.
 #define CH_HOPS_OFF              254
+// "direct" (CLI-Keyword): nur direkt gehoerte Pakete (path_hash_count == 0)
+// werden einmal weiterge/repeatet. Additiv zu 0=off / 1..63=Cap / 254=clear,
+// damit bestehende Prefs und numerische Backups unveraendert bleiben.
+// Numerisch 253 statt 0, weil 0 bereits 'off' bedeutet (auch $companion).
+#define CH_HOPS_DIRECT           253
+
+// Einzige Quelle fuer die ch.hops-Cap-Semantik (RX-Hot-Path + Backup-Restore):
+//   0             = nie repeaten
+//   1..63         = repeaten wenn path_hash_count <= cap
+//   CH_HOPS_DIRECT= repeaten NUR bei path_hash_count == 0
+//   CH_HOPS_OFF   = kein Cap (folge flood_max)
+inline bool chHopsCapValid(uint8_t cap) {
+  return cap <= 63 || cap == CH_HOPS_DIRECT || cap == CH_HOPS_OFF;
+}
+
+inline bool chHopsCapExceeded(uint8_t cap, uint8_t path_hash_count) {
+  if (cap == CH_HOPS_OFF) return false;
+  if (cap == 0) return true;
+  if (cap == CH_HOPS_DIRECT) return path_hash_count != 0;
+  return path_hash_count > cap;
+}
+
+// Strengheits-Rang fuer das Zusammenführen mehrerer External-Hash-Matches
+// (kleinster Rang = restriktivster Cap gewinnt). 0 < 1..63 < direct < OFF.
+inline uint16_t chHopsCapRank(uint8_t cap) {
+  if (cap == CH_HOPS_OFF) return 255;
+  if (cap == CH_HOPS_DIRECT) return 64;
+  return cap;  // 0..63
+}
 
 #define TELEM_MODE_DENY            0
 #define TELEM_MODE_ALLOW_FLAGS     1     // use contact.flags
@@ -110,6 +139,13 @@ struct ScopeRegEntry {
   float    bbox_lon_max;
 };                            // = 16 + 16 + 1 + 3 + 16 = 52 Byte/Slot
 
+
+// DL9SAU 2026-12-26: Bit 2 in FilterEntry.flags / FilterScopeEntry.flags =
+// temporaer deaktiviert (Eintrag bleibt gespeichert, wird beim Matchen
+// uebersprungen; 'disable'/'enable' statt loeschen + neu anlegen).
+// Bit 0/1 = ^/$ Anker bzw. scope-Profil, Bit 3..7 frei.
+// Backup/Restore schreibt/liest flags unveraendert -> kein Formatbruch.
+#define FILTER_FLAG_DISABLED 0x04
 
 class NodePrefs : public ConfigSerializer {  // persisted to file
 public:
@@ -318,11 +354,12 @@ public:
   // FNV-1a 32-bit Hash ueber den Channel-Namen -- Kollisions-
   // Wahrscheinlichkeit fuer 40 Eintraege < 2e-9.
   // Cap-Werte:
-  //   254 (CH_HOPS_OFF) = kein expliziter Cap (Entry sollte dann nicht
-  //                       in der Liste stehen; defensiv akzeptiert)
-  //   0                  = "nicht repeaten" (z.B. Public gegen Spam)
-  //   1..flood_max       = expliziter Cap (Drop wenn
-  //                        path_hash_count > N)
+  //   254 (CH_HOPS_OFF)    = kein expliziter Cap (Entry sollte dann nicht
+  //                          in der Liste stehen; defensiv akzeptiert)
+  //   253 (CH_HOPS_DIRECT) = 'direct': nur path_hash_count == 0 repeaten
+  //   0                    = "nicht repeaten" (z.B. Public gegen Spam)
+  //   1..63                = expliziter Cap (Drop wenn
+  //                          path_hash_count > N)
   // $companion-Slot wird in setupCompanionChannel() im Cache forced auf
   // 0 gesetzt -- NICHT in dieser Liste persistiert (Sicherheitsmassnahme).
   // CH_HOPS_FLAG_EXTERNAL: Entry referenziert einen NICHT-abonnierten
@@ -352,9 +389,10 @@ public:
   // Wunschliste 32: Repeat-Cap fuer Group-Messages auf Channels die
   // NICHT in unserer channels[]-Liste stehen (channel_hash[0] matched
   // keinen Eintrag). Default-Verhalten fuer Unbekannte.
-  //   CH_HOPS_OFF (254) = kein Cap, es greift flood_max (Status quo)
-  //   0                  = nicht repeaten
-  //   1..flood_max       = expliziter Cap
+  //   CH_HOPS_OFF (254)    = kein Cap, es greift flood_max (Status quo)
+  //   CH_HOPS_DIRECT (253) = 'direct': nur path_hash_count == 0 repeaten
+  //   0                    = nicht repeaten
+  //   1..63                = expliziter Cap
   // Pre-Init via begin() VOR loadPrefs(), damit fresh-install /
   // Firmware-Upgrade-ohne-Save den 'off'-Default sehen statt 'nicht
   // repeaten' (memset 0). Persistierte User-Werte ueberschreiben das.
@@ -497,6 +535,10 @@ public:
   // Filter sind 'for-us' (only) -- App-Push wird unterdrueckt, Repeat
   // bleibt unbeeinflusst. Phase 1: nur drop-Listen, keine allow-
   // Listen, keine per-Channel-Ausnahmen, keine Pattern-Sprache.
+  // DL9SAU 2026-12-26: Bit 2 = temporaer deaktiviert (Eintrag bleibt
+  // gespeichert, wird beim Matchen uebersprungen; 'disable'/'enable' statt
+  // loeschen + neu anlegen). Bit 0/1 = ^/$ Anker, Bit 3..7 frei.
+  // Backup/Restore schreibt/liest flags unveraendert -> kein Formatbruch.
   struct FilterEntry {
     char pattern[31];
     uint8_t flags;

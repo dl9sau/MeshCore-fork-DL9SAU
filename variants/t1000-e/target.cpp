@@ -115,9 +115,17 @@ void T1000SensorManager::loop() {
 
   if (millis() > next_gps_update) {
     if (_nmea->isGpsOn() && _nmea->hasValidFix()) {
-      node_lat = ((double)_nmea->getLatitude())/1000000.;
-      node_lon = ((double)_nmea->getLongitude())/1000000.;
-      node_altitude = ((double)_nmea->getAltitude()) / 1000.0;
+      double lat = ((double)_nmea->getLatitude()) / 1000000.0;
+      double lon = ((double)_nmea->getLongitude()) / 1000000.0;
+      // Zweite Plausibilitaets-Ebene vor node_lat/lon (wird via savePrefs()
+      // in /new_prefs persistiert): NaN/Inf scheitern am Range-Vergleich,
+      // 0,0 ist der "unbekannt"-Zustand.
+      if (lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0
+          && !(lat == 0.0 && lon == 0.0)) {
+        node_lat = lat;
+        node_lon = lon;
+        node_altitude = ((double)_nmea->getAltitude()) / 1000.0;
+      }
     }
     next_gps_update = millis() + 1000;
   }

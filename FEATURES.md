@@ -227,10 +227,12 @@ unterdrücken.
 
 ### Hop-Cap je Channel
 
-`set ch.hops <channel-name> <N>` — pro bekanntem Channel separate Hop-
-Begrenzung. Standardmäßig folgt jeder Channel dem globalen `flood_max`,
-kann aber individuell hochgesetzt oder eingeschränkt werden. Plus
-`ch.hops unknown <N>` für unbekannte Channels.
+`set ch.hops <channel-name> <clear|off|direct|N>` — pro bekanntem Channel
+separate Hop-Begrenzung für Group-Messages. Standardmäßig folgt jeder
+Channel dem globalen `flood_max` (`clear`), `off` (Alias `0`) repeetet
+gar nicht, `direct` repeetet nur direkt gehörte Pakete (Hop 0), und
+`1..63` repeaten bei `path_hash_count <= N`. Plus `ch.hops unknown <...>`
+für unbekannte Channels und `#hashtag` für nicht abonnierte Channels.
 
 ### Differenzierte globale Hop-Caps
 

@@ -822,7 +822,15 @@ void setup() {
   // "booted"-Push. Aufruf hier entfaellt komplett.
 
 #if ENV_INCLUDE_GPS == 1
-  the_mesh.applyGpsPrefs();
+  // TODO(DL9SAU/T1000-E 1.19.0, M20->M21 Boot-Hang): applyGpsPrefs() haengt beim
+  // Boot (BOOT-DIAG: stoppt nach M20). State-Change-Guard in CommonGpsPrefs::apply()
+  // reicht allein NICHT. Verdacht: Airoha/MicroNMEA-Apply-Pfad, z.B.
+  // AirohaGpsDriver::stop()/enterBackupSleep() -> NmeaGpsDriver::drain()
+  // (while(available)>0 read() OHNE Timeout/Limit) und/oder Boot-Doppelinit
+  // durch T1000SensorManager::begin() + setGpsOn(). Workaround: Boot-Apply
+  // ueberspringen; GPS on/off per CLI funktioniert (1.17.1-Verhalten).
+  // the_mesh.applyGpsPrefs();
+  (void)0;
 #endif
 
 #if defined(NRF52_PLATFORM) && defined(NRF52_FORCE_DEFAULT_BLE_NAME)

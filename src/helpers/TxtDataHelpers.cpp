@@ -151,14 +151,33 @@ static void _ftoa(float f, char *p, int *status)
 }
 
 const char* StrHelper::ftoa(float f) {
-  static char tmp[16];
-  int status;
-  _ftoa(f, tmp, &status);
-  if (status) {
-    tmp[0] = '0';  // fallback/error value
-    tmp[1] = 0;
+  // Integer formatting (no %f, no ltoa, no float bit-manip): the old _ftoa()
+  // used signed int32 shifts + ltoa() and could hang (WDT) on nRF52 for some
+  // values (observed: "get freq" via app CMD_RUN_CLI_COMMAND). 6 decimals,
+  // trailing zeros trimmed. Safe on targets without printf-float.
+  static char s[24];
+  double v = (double)f;
+  bool neg = v < 0.0;
+  if (neg) v = -v;
+  // NaN/Inf guard (no <math.h> dependency): out-of-range -> "0"
+  if (!(v >= 0.0) || v > 2147483647.0) { s[0] = '0'; s[1] = 0; return s; }
+  unsigned long whole = (unsigned long)v;
+  unsigned long frac = (unsigned long)((v - (double)whole) * 1000000.0 + 0.5);
+  if (frac >= 1000000UL) { whole++; frac -= 1000000UL; }
+  char tmp[24];
+  snprintf(tmp, sizeof(tmp), "%lu.%06lu", whole, frac);
+  int L = (int)strlen(tmp);
+  while (L > 2 && tmp[L - 1] == '0') tmp[--L] = 0;
+  if (L > 1 && tmp[L - 1] == '.') tmp[--L] = 0;
+  if (neg) {
+    s[0] = '-';
+    strncpy(s + 1, tmp, sizeof(s) - 2);
+    s[sizeof(s) - 1] = 0;
+  } else {
+    strncpy(s, tmp, sizeof(s) - 1);
+    s[sizeof(s) - 1] = 0;
   }
-  return tmp;
+  return s;
 }
 
 const char* StrHelper::ftoa3(float f) {

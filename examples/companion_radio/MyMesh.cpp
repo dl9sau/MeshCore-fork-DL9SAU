@@ -132,6 +132,26 @@ static const char* utf8Field(char* out, size_t outsz, const char* src,
 #define DIRECT_SEND_PERHOP_EXTRA_MILLIS 250
 #define LAZY_CONTACTS_WRITE_DELAY       5000
 
+#ifdef DL9SAU_CLI_CMD_TRACE
+  // DL9SAU 2026-12-24: App-Terminal-Diagnose bleibt im App-Terminal.
+  // Nie auf USB-Serial (Adafruit_USBD_CDC::write() kann bei DTR=true ohne
+  // lesenden Host blockieren) und nie in den $companion-Channel: die Zeilen
+  // gehen nur waehrend eines aktiven CMD_RUN_CLI_COMMAND-Capture in den
+  // RESP_CODE_CLI_REPLY-Puffer. Ausserhalb dieses Pfads ist der Trace no-op.
+  #define CLI_CMD_TRACE(...) do { \
+    if (_admin_capture_active) { \
+      char _cli_trace_buf[168]; \
+      int _cli_trace_n = snprintf(_cli_trace_buf, sizeof(_cli_trace_buf), __VA_ARGS__); \
+      if (_cli_trace_n > 0) { \
+        if (_cli_trace_n >= (int)sizeof(_cli_trace_buf)) _cli_trace_n = sizeof(_cli_trace_buf) - 1; \
+        pushCompanionMessage(_cli_trace_buf); \
+      } \
+    } \
+  } while (0)
+#else
+  #define CLI_CMD_TRACE(...) do {} while (0)
+#endif
+
 #define PUBLIC_GROUP_PSK                "izOH6cXN6mrJ5e26oRXNcg=="
 
 // these are _pushed_ to client app at any time
@@ -1667,10 +1687,44 @@ static bool patternTokenMatch(const char* pattern, size_t pl,
 }
 
 // Filter-Aufrufer: Anker stecken vorab in e.flags (^/$ beim Anlegen geparst).
+// FILTER_FLAG_DISABLED ueberspringt den Eintrag, ohne ihn zu loeschen
+// (gilt fuer sender/text/advert-name, alle ueber diese Funktion laufen).
 bool MyMesh::filterPatternMatch(const NodePrefs::FilterEntry& e, const char* s) {
-  if (!s) return false;
+  if (!s || (e.flags & FILTER_FLAG_DISABLED)) return false;
   return patternTokenMatch(e.pattern, strlen(e.pattern), s, strlen(s),
                            (e.flags & 0x01) != 0, (e.flags & 0x02) != 0);
+}
+
+// DL9SAU 2026-12-26: Filter-Eintrag per 1-basierter Index ODER Pattern
+// (case-insens., mit/ohne Quotes und ^/$ Anker) finden -- genutzt von
+// 'remove' und 'disable'/'enable' in allen Filter-Achsen.
+// Rueckgabe: Index >= 0, -1 = nicht gefunden, -2 = Index out of range.
+static int findFilterEntryByArg(const NodePrefs::FilterEntry* arr, uint8_t cnt,
+                                const char* raw_arg) {
+  if (!raw_arg || !*raw_arg || cnt == 0) return -1;
+  char* endp = NULL;
+  long idx = strtol(raw_arg, &endp, 10);
+  if (endp && endp != raw_arg
+      && (*endp == 0 || *endp == ' ' || *endp == '\t'
+          || *endp == '\r' || *endp == '\n')) {
+    return (idx >= 1 && (uint32_t)idx <= cnt) ? (int)(idx - 1) : -2;
+  }
+  const char* pat = raw_arg;
+  size_t plen = strlen(pat);
+  while (plen > 0 && (pat[plen-1] == ' ' || pat[plen-1] == '\t'
+                      || pat[plen-1] == '\r' || pat[plen-1] == '\n')) plen--;
+  if (plen >= 2 && pat[0] == '"' && pat[plen-1] == '"') { pat++; plen -= 2; }
+  uint8_t fl = 0;
+  if (plen > 0 && pat[0] == '^') { fl |= 0x01; pat++; plen--; }
+  if (plen > 0 && pat[plen-1] == '$') { fl |= 0x02; plen--; }
+  for (uint8_t i = 0; i < cnt; i++) {
+    // Nur Anker-Bits vergleichen -- ein deaktivierter Eintrag bleibt
+    // auffindbar (und loeschbar/reenablebar).
+    if ((arr[i].flags & 0x03) == fl
+        && strncasecmp(arr[i].pattern, pat, plen) == 0
+        && arr[i].pattern[plen] == 0) return (int)i;
+  }
+  return -1;
 }
 
 // 2026-07-11: wiederverwendbarer Text-Pattern-Match fuer CLI-Suchen
@@ -1838,7 +1892,8 @@ bool MyMesh::filterScopeMatch(const char* scope_name, int channel_idx,
   // keep vor drop. Pro-Pattern channel-filter + profile-filter.
   for (uint8_t i = 0; i < _prefs.filter_scope_keep_count
        && i < sizeof(_prefs.filter_scope_keep)/sizeof(_prefs.filter_scope_keep[0]); i++) {
-    if (!profile_matches(_prefs.filter_scope_keep[i].flags)) continue;
+    if ((_prefs.filter_scope_keep[i].flags & FILTER_FLAG_DISABLED)
+        || !profile_matches(_prefs.filter_scope_keep[i].flags)) continue;
     if (!filterAppliesToChannel(channel_idx,
                                 _prefs.filter_scope_keep_chan_on[i],
                                 _prefs.filter_scope_keep_chan_ex[i])) continue;
@@ -1846,7 +1901,8 @@ bool MyMesh::filterScopeMatch(const char* scope_name, int channel_idx,
   }
   for (uint8_t i = 0; i < _prefs.filter_scope_drop_count
        && i < sizeof(_prefs.filter_scope_drop)/sizeof(_prefs.filter_scope_drop[0]); i++) {
-    if (!profile_matches(_prefs.filter_scope_drop[i].flags)) continue;
+    if ((_prefs.filter_scope_drop[i].flags & FILTER_FLAG_DISABLED)
+        || !profile_matches(_prefs.filter_scope_drop[i].flags)) continue;
     if (!filterAppliesToChannel(channel_idx,
                                 _prefs.filter_scope_drop_chan_on[i],
                                 _prefs.filter_scope_drop_chan_ex[i])) continue;
@@ -2516,7 +2572,7 @@ void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packe
   // Annotation chronologisch oberhalb der eigentlichen Nachricht
   // einsortiert wird.
   // Reise-Toggle 2026-06-08: DM-Vorab-Frame [#scope, direct] nur wenn
-  // messages_append_scope_to_name on. Default ON (DL9SAU 2026-07-21 #1).
+  // messages_append_scope_to_name on. Default OFF (2026-12-08).
   if ((txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_SIGNED_PLAIN)
       && _prefs.messages_append_scope_to_name) {
     uint32_t name_h = fnv1a32((const char*)from.id.pub_key, 6);
@@ -2719,8 +2775,8 @@ static const char* ptypeName(uint8_t pt) {
     case PAYLOAD_TYPE_TXT_MSG:    return "TXT";
     case PAYLOAD_TYPE_ACK:        return "ACK";
     case PAYLOAD_TYPE_ADVERT:     return "ADV";
-    case PAYLOAD_TYPE_GRP_TXT:    return "GRP";
-    case PAYLOAD_TYPE_GRP_DATA:   return "GDATA";
+    case PAYLOAD_TYPE_GRP_TXT:    return "CH";
+    case PAYLOAD_TYPE_GRP_DATA:   return "CHDATA";
     case PAYLOAD_TYPE_ANON_REQ:   return "ANON";
     case PAYLOAD_TYPE_PATH:       return "PATH";
     case PAYLOAD_TYPE_TRACE:      return "TRC";
@@ -2799,50 +2855,60 @@ void MyMesh::deliveryTraceEcho(mesh::Packet* packet) {
   // zur Channel-/DM-Message-Anzeige: "#<region>" bekannt / "#?" scoped-unbekannt
   // / "#*" unscoped. Kein roher transport_code -- der ist HMAC(scope-key,
   // type||payload), content-abhaengig, taugt NICHT als Scope-Kennung.
-  uint32_t scope_h;
   char scopelabel[24];
-  computeScopeLabel(packet, scope_h, scopelabel, sizeof(scopelabel));  // enthaelt schon '#'
+  formatScopeTrace(packet, scopelabel, sizeof(scopelabel));  // "#name" / "#?" / "no"
   if ((ptype == PAYLOAD_TYPE_GRP_TXT || ptype == PAYLOAD_TYPE_GRP_DATA)
       && packet->payload_len >= 1) {
     uint8_t ch_hash = packet->payload[0];
-    // DL9SAU 2026-07-18: NICHT per kollidierendem hash[0] matchen (1-Byte -> Public
-    // vs #local verwechselt). Der fruehere _rx_decoded_ci-Fix greift hier nicht:
-    // dieses Echo ist unser EIGENER Send (m==1) und damit ein Duplikat -> hasSeen-
-    // Dedup verwirft es VOR onChannelMessageRecv -> nie dekodiert. Loesung: den beim
-    // Send gemerkten Channel-Index aus dem Coalesce-Eintrag holen (confirm_key ==
-    // calcShortHash bindet ihn an genau dieses Echo; Trace laeuft VOR
-    // dropCoalesceByConfirm). Ein Lookup, keine Channel-Suche. Fallback (kein
-    // Eintrag, z.B. evicted/coalesce-off): alter hash[0]-Match.
+    // DL9SAU 2026-07-18 / 2026-12-22: NICHT per kollidierendem hash[0] matchen
+    // (1-Byte -> Public vs #local verwechselt). Dieses Echo ist unser EIGENER
+    // Send (m==1) und damit ein Duplikat -> hasSeen-Dedup verwirft es VOR
+    // onChannelMessageRecv -> nie dekodiert. Exakter Griff: confirm_key ==
+    // calcShortHash bindet den Channel-Index an genau dieses Paket.
+    // 1) Echo-Channel-Cache (ueberlebt dropCoalesceByConfirm -> deckt auch
+    //    spaete Repeat-Echos hop=2..N ab).
+    // 2) Aktiver Coalesce-Eintrag (Trace laeuft vor dropCoalesceByConfirm).
+    // 3) Ein DEGENERAT eindeutiger hash[0]-Treffer unter allen Channels.
+    //    Bei 0 oder >1 Treffern: KEIN falscher Name, sondern Hash-Hint '#?'.
     uint32_t echo_h = calcShortHash(packet);
-    int coalesce_ci = -1;
-    for (int i = 0; i < RESEND_COALESCE_N; i++) {
-      const ResendCoalesce& ce = _resend_coalesce[i];
-      if (ce.used && !ce.is_dm && ce.confirm_key != 0 && ce.confirm_key == echo_h) {
-        coalesce_ci = ce.ch_idx; break;
+    int resolved_ci = -1;
+    for (int i = 0; i < ECHO_CHANNEL_N; i++) {
+      const EchoChannelRecord& er = _echo_channels[i];
+      if (er.confirm_key == echo_h
+          && (long)(millis() - er.at_millis) < 60000L) {
+        resolved_ci = er.ch_idx; break;
+      }
+    }
+    if (resolved_ci < 0) {
+      for (int i = 0; i < RESEND_COALESCE_N; i++) {
+        const ResendCoalesce& ce = _resend_coalesce[i];
+        if (ce.used && !ce.is_dm && ce.confirm_key != 0 && ce.confirm_key == echo_h) {
+          resolved_ci = ce.ch_idx; break;
+        }
       }
     }
     char chname[34]; chname[0] = 0;
     ChannelDetails ch;
-    if (coalesce_ci >= 0 && getChannel(coalesce_ci, ch) && ch.name[0]) {
-      strncpy(chname, ch.name, sizeof(chname) - 1);
-      chname[sizeof(chname) - 1] = 0;
+    if (resolved_ci >= 0 && getChannel(resolved_ci, ch) && ch.name[0]) {
+      StrHelper::strzcpy(chname, ch.name, sizeof(chname));
     } else {
+      int hash_matches = 0;
       for (int ci = 0; ci < MAX_GROUP_CHANNELS; ci++) {
         if (!getChannel(ci, ch)) continue;
         if (ch.name[0] == 0) continue;
         if (ch.channel.hash[0] == ch_hash) {
-          strncpy(chname, ch.name, sizeof(chname) - 1);
-          chname[sizeof(chname) - 1] = 0;
-          break;
+          hash_matches++;
+          if (hash_matches == 1) StrHelper::strzcpy(chname, ch.name, sizeof(chname));
         }
       }
+      if (hash_matches != 1) chname[0] = 0;  // mehrdeutig -> Hash-Hint statt Fehllabel
     }
     if (chname[0])
-      traceCompanion(TRACE_DELIVERY, "[deliv] ch %s (%s) repeat via %s hop=%u",
+      traceCompanion(TRACE_DELIVERY, "[deliv] CH %s (%s) repeat via %s hop=%u",
                      chname, scopelabel, rephex, cnt);
     else
-      // Channelname unbekannt -> Hash bleibt als Channel-ID, Scope dahinter.
-      traceCompanion(TRACE_DELIVERY, "[deliv] ch #%02x (%s) repeat via %s hop=%u",
+      // Channel nicht eindeutig aufloesbar -> '#' + Hash-Hint, kein falscher Name.
+      traceCompanion(TRACE_DELIVERY, "[deliv] CH #? (hash=%02x, %s) repeat via %s hop=%u",
                      ch_hash, scopelabel, rephex, cnt);
   } else {
     traceCompanion(TRACE_DELIVERY, "[deliv] %s (%s) repeat via %s hop=%u",
@@ -3061,10 +3127,12 @@ bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
   }
 
   // Wunschliste 32 Pre-Flight: GRP-Cap-Check als Vor-Berechnung.
-  // Cap-Encoding: CH_HOPS_OFF=skip / 0=immer droppen / 1..N=droppen wenn
-  // path_hash_count > N. Restriktivster Match aus allen matchenden Slots +
-  // External-Eintraegen gewinnt. Unbekannter ch_hash: flood_max_unknown_chan.
-  // Ergebnis wird im scope-Block (else-if unten) konsumiert.
+  // Cap-Encoding (siehe chHopsCapExceeded in CompanionNodePrefs.h):
+  //   CH_HOPS_OFF=skip / 0=immer droppen / 1..N=droppen wenn
+  //   path_hash_count > N / CH_HOPS_DIRECT='direct': droppen wenn
+  //   path_hash_count != 0. Restriktivster Match aus allen matchenden
+  //   External-Eintraegen gewinnt. Unbekannter ch_hash:
+  //   flood_max_unknown_chan. Ergebnis wird im scope-Block konsumiert.
   bool grp_cap_violated = false;
   const char* grp_cap_reason = NULL;
   if ((ptype == PAYLOAD_TYPE_GRP_TXT || ptype == PAYLOAD_TYPE_GRP_DATA)
@@ -3091,12 +3159,12 @@ bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
         if (en.channel_hash != ch_hash) continue;
         matched = true;
         if (en.cap == CH_HOPS_OFF) continue;
-        if (eff_cap == CH_HOPS_OFF || en.cap < eff_cap) eff_cap = en.cap;
+        if (eff_cap == CH_HOPS_OFF
+            || chHopsCapRank(en.cap) < chHopsCapRank(eff_cap)) eff_cap = en.cap;
       }
     }
     if (!matched) eff_cap = _prefs.flood_max_unknown_chan;
-    if (eff_cap != CH_HOPS_OFF
-        && (eff_cap == 0 || packet->getPathHashCount() > eff_cap)) {
+    if (chHopsCapExceeded(eff_cap, packet->getPathHashCount())) {
       grp_cap_violated = true;
       grp_cap_reason = matched ? "ch.hops-cap" : "unknown-chan-cap";
     }
@@ -3175,10 +3243,11 @@ bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
   // konsumiert, sodass GRP-Pakete normal durch hasTransportCodes/
   // scopeAllowedForRepeat laufen.
   //
-  // Cap-Encoding:
-  //   CH_HOPS_OFF (254) -> kein Cap, skip
-  //   0                 -> immer droppen
-  //   1..N              -> droppen wenn path_hash_count > N
+  // Cap-Encoding (chHopsCapExceeded):
+  //   CH_HOPS_OFF (254)    -> kein Cap, skip
+  //   0                    -> immer droppen
+  //   CH_HOPS_DIRECT (253) -> droppen wenn path_hash_count != 0
+  //   1..N                 -> droppen wenn path_hash_count > N
   else if (ptype == PAYLOAD_TYPE_ADVERT || ptype == PAYLOAD_TYPE_ACK ||
       ptype == PAYLOAD_TYPE_GRP_TXT || ptype == PAYLOAD_TYPE_GRP_DATA ||
       ptype == PAYLOAD_TYPE_MULTIPART || ptype == PAYLOAD_TYPE_CONTROL ||
@@ -3452,17 +3521,18 @@ bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
                     : (at == ADV_TYPE_SENSOR) ? "SENSOR" : "?";
     // DL9SAU 2026-07-15: 6-Byte-Pubkey-Prefix des WERBENDEN Nodes mitloggen
     // (Advert-Payload beginnt mit dem 32-Byte-Pubkey). Zeigt WELCHER fremde
-    // Repeater advertet -- zusammen mit dem scope=yes/no unten sieht man auf
-    // einen Blick, welche Repeater ihre Adverts bereits scoped aussenden.
+    // Repeater advertet -- zusammen mit dem scope=#xxx/#?/no unten sieht man
+    // auf einen Blick, welche Repeater ihre Adverts bereits scoped aussenden.
     char idhex[13];
     mesh::Utils::toHex(idhex, packet->payload, 6);
     snprintf(type_str, sizeof(type_str), "ADV:%s %s", atn, idhex);
   } else if ((ptype == PAYLOAD_TYPE_GRP_TXT || ptype == PAYLOAD_TYPE_GRP_DATA)
              && packet->payload_len >= 1) {
-    // DL9SAU 2026-07-16: Channel-Zuordnung mitloggen -- zeigt WELCHER Channel den
-    // GRP-Flood traegt: Name falls wir ihn kennen, sonst der 1-Byte-Channel-Hash.
-    // Wichtig um Fremd-GRP_DATA-Traffic einzuordnen (data_type steckt verschluesselt
-    // im Payload -> im Forward nicht sichtbar; nur Channel/Hash + scope=yes/no).
+    // DL9SAU 2026-07-16 / 2026-12-22: Channel-Zuordnung mitloggen -- zeigt
+    // WELCHER Channel den CH-Flood traegt: Name falls wir ihn sicher kennen,
+    // sonst 'ch?%02x' (Hash-Hint). Wichtig um Fremd-CHDATA-Traffic einzuordnen
+    // (data_type steckt verschluesselt im Payload -> im Forward nicht sichtbar;
+    // nur Channel/Hash + scope=#xxx/#?/no).
     uint8_t ch_hash = packet->payload[0];
     char chname[24]; chname[0] = 0;
     // DL9SAU 2026-07-17 (Phase 2): Namen NUR bei bestaetigtem Decode zeigen
@@ -3494,9 +3564,10 @@ bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
     // anderen Stellen im Code: pathBytes + payload + 2 Header-Bytes).
     _tx_repeat_airtime_ms += _radio->getEstAirtimeFor(
         packet->getPathByteLen() + packet->payload_len + 2);
+    char scope_trace[24];
+    formatScopeTrace(packet, scope_trace, sizeof(scope_trace));
     traceCompanion(TRACE_REPEAT, "[repeat] %s hops=%u scope=%s",
-                   type_str, (unsigned)packet->getPathHashCount(),
-                   packet->hasTransportCodes() ? "yes" : "no");
+                   type_str, (unsigned)packet->getPathHashCount(), scope_trace);
   } else {
     traceCompanion(TRACE_FILTER, "[filter] reject %s hops=%u reason=%s",
                    type_str, (unsigned)packet->getPathHashCount(),
@@ -4318,19 +4389,22 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
     }
     int ch_idx = (int)ch_idx_check;
     if (sender_buf[0] && filterSenderDropMatch(sender_buf, ch_idx)) {
-      traceCompanion(TRACE_FILTER, "[filter] GRP dropped: sender='%s'", sender_buf);
+      traceCompanion(TRACE_FILTER, "[filter] CH dropped: sender='%s'", sender_buf);
       return;
     }
     if (filterTextDropMatch(text_only, ch_idx)) {
-      traceCompanion(TRACE_FILTER, "[filter] GRP dropped: text-match");
+      traceCompanion(TRACE_FILTER, "[filter] CH dropped: text-match");
       return;
     }
     // Wunschliste 46 Phase 5: scope-Filter (Display-Pfad). sc_name oben schon
     // aufgeloest (NULL = unscoped ODER scoped-aber-unbekannt; beide matchen
     // 'unscoped' im Filter).
     if (filterScopeMatch(sc_name, ch_idx, /*for_repeat=*/false)) {
-      traceCompanion(TRACE_FILTER, "[filter] GRP dropped: scope='%s'",
-                     sc_name ? sc_name : "unscoped");
+      char scope_trace[32];
+      if (!has_tc) snprintf(scope_trace, sizeof(scope_trace), "no");
+      else if (sc_name) snprintf(scope_trace, sizeof(scope_trace), "#%s", sc_name);
+      else snprintf(scope_trace, sizeof(scope_trace), "#?");
+      traceCompanion(TRACE_FILTER, "[filter] CH dropped: scope=%s", scope_trace);
       return;
     }
   }
@@ -6913,6 +6987,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
       _serial(NULL), telemetry(MAX_PACKET_PAYLOAD - 4), _store(&store), _ui(NULL), _listener(NULL), _iter(0) {
   _iter_started = false;
   _cli_rescue = false;
+  _prefs_save_pending = false;
   // 5 Offline-Buckets: DL9SAU 2026-07-17 jetzt lazy per calloc alloziert
   // (Pointer NULL-init im Header, calloc nullt seq_no=0). Kein memset noetig.
   // Konstruktor laeuft vor dem ersten addToOfflineQueue, so dass spaeter
@@ -7166,20 +7241,68 @@ void MyMesh::begin(bool has_display) {
   // Risiko bzw. ungueltiges KeyPair). Wir pruefen sum() der prv_key,
   // 0 oder 32*0xFF -> Indikator fuer korrupten/leeren Load.
   uint8_t identity_status = 0;
-#if defined(NRF52_PLATFORM) && defined(NRF52_RECOVER_FORMAT_INTERNALFS_EARLY)
+#if defined(NRF52_PLATFORM) && (defined(NRF52_RECOVER_FORMAT_INTERNALFS_EARLY) || defined(RECOVERY_FORMAT))
   // One-shot recovery: InternalFS is corrupted (reads may work, writes hang).
-  // Backup identity/prefs/BLE bonds into RAM, format InternalFS, restore them.
+  // Backup identity/prefs/BLE bonds, format InternalFS, restore them.
   // Flash this build ONCE, then flash normal firmware.
+  // Also dumps files as base64 over serial for manual rescue.
   {
     Serial.println("\r\n# [T1000-E diag] RECOVER_EARLY: backup InternalFS..."); Serial.flush();
-    auto readWhole = [&](const char* path, uint8_t* dst, size_t maxlen) -> size_t {
+    auto dumpBase64 = [&](const char* path, const uint8_t* data, size_t len) {
+      static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      Serial.print("# [T1000-E diag] RECOVER_DUMP_BEGIN name="); Serial.print(path);
+      Serial.print(" size="); Serial.println((unsigned long)len); Serial.flush();
+      char line[80]; size_t li = 0;
+      for (size_t i = 0; i < len; i += 3) {
+        uint32_t n = ((uint32_t)data[i] << 16) | ((i + 1 < len ? data[i + 1] : 0) << 8) | (i + 2 < len ? data[i + 2] : 0);
+        char out[4] = { B64[(n >> 18) & 63], B64[(n >> 12) & 63], (i + 1 < len) ? B64[(n >> 6) & 63] : '=', (i + 2 < len) ? B64[n & 63] : '=' };
+        for (int k = 0; k < 4; k++) { line[li++] = out[k]; if (li == 76) { line[li] = 0; Serial.println(line); Serial.flush(); li = 0; } }
+      }
+      if (li) { line[li] = 0; Serial.println(line); Serial.flush(); }
+      Serial.print("# [T1000-E diag] RECOVER_DUMP_END name="); Serial.println(path); Serial.flush();
+    };
+    auto readWhole = [&](const char* path, uint8_t* dst, size_t maxlen, bool dump) -> size_t {
       File f = _store->openRead(path);
       if (!f) { Serial.print("# [T1000-E diag] RECOVER_EARLY: missing "); Serial.println(path); Serial.flush(); return 0; }
       size_t sz = (size_t)f.size();
-      if (sz == 0 || sz > maxlen) { Serial.print("# [T1000-E diag] RECOVER_EARLY: bad size "); Serial.print(path); Serial.print(" sz="); Serial.println((unsigned long)sz); Serial.flush(); f.close(); return 0; }
+      if (sz == 0) { Serial.print("# [T1000-E diag] RECOVER_EARLY: empty "); Serial.println(path); Serial.flush(); f.close(); return 0; }
+      if (sz > maxlen) {
+        Serial.print("# [T1000-E diag] RECOVER_EARLY: large file "); Serial.print(path); Serial.print(" sz="); Serial.println((unsigned long)sz); Serial.flush();
+        // stream-read and dump in chunks (no big RAM buffer)
+        static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        Serial.print("# [T1000-E diag] RECOVER_DUMP_BEGIN name="); Serial.print(path);
+        Serial.print(" size="); Serial.println((unsigned long)sz); Serial.flush();
+        uint8_t buf[192]; size_t nbuf = 0; size_t total = 0; char line[80]; size_t li = 0;
+        while (f.available()) {
+          int n = f.read(buf + nbuf, sizeof(buf) - nbuf);
+          if (n <= 0) break;
+          nbuf += (size_t)n; total += (size_t)n;
+          size_t i = 0;
+          while (i + 3 <= nbuf) {
+            uint32_t v = ((uint32_t)buf[i] << 16) | ((uint32_t)buf[i+1] << 8) | buf[i+2];
+            char out[4] = { B64[(v>>18)&63], B64[(v>>12)&63], B64[(v>>6)&63], B64[v&63] };
+            for (int k=0;k<4;k++){ line[li++]=out[k]; if(li==76){ line[li]=0; Serial.println(line); Serial.flush(); li=0; } }
+            i += 3;
+          }
+          size_t rem = nbuf - i;
+          for (size_t r = 0; r < rem; r++) buf[r] = buf[i + r];
+          nbuf = rem;
+        }
+        f.close();
+        if (nbuf > 0) {
+          uint32_t v = ((uint32_t)buf[0] << 16) | ((nbuf > 1 ? buf[1] : 0) << 8);
+          char out[4] = { B64[(v>>18)&63], B64[(v>>12)&63], nbuf > 1 ? B64[(v>>6)&63] : '=', '=' };
+          for (int k=0;k<4;k++){ line[li++]=out[k]; if(li==76){ line[li]=0; Serial.println(line); Serial.flush(); li=0; } }
+        }
+        if (li) { line[li] = 0; Serial.println(line); Serial.flush(); }
+        Serial.print("# [T1000-E diag] RECOVER_DUMP_END name="); Serial.println(path); Serial.flush();
+        Serial.print("# [T1000-E diag] RECOVER_EARLY: dumped bytes="); Serial.println((unsigned long)total); Serial.flush();
+        return 0; // not restorable into small buffer
+      }
       size_t rd = f.read(dst, sz);
       f.close();
       Serial.print("# [T1000-E diag] RECOVER_EARLY: read "); Serial.print(path); Serial.print(" bytes="); Serial.println((unsigned long)rd); Serial.flush();
+      if (dump && rd > 0) dumpBase64(path, dst, rd);
       return rd;
     };
     auto writeWhole = [&](const char* path, const uint8_t* src, size_t len) -> bool {
@@ -7192,11 +7315,11 @@ void MyMesh::begin(bool has_display) {
       return wr == len;
     };
 
-    static uint8_t idbuf[96]; size_t idlen = readWhole("/_main.id", idbuf, sizeof(idbuf));
-    static uint8_t prefsbuf[768]; size_t prefslen = 0;
+    static uint8_t idbuf[96]; size_t idlen = readWhole("/_main.id", idbuf, sizeof(idbuf), true);
+    static uint8_t prefsbuf[4096]; size_t prefslen = 0;
     const char* prefsname = NULL;
-    if (_store->getPrimaryFS()->exists("/new_prefs")) { prefsname = "/new_prefs"; prefslen = readWhole("/new_prefs", prefsbuf, sizeof(prefsbuf)); }
-    else if (_store->getPrimaryFS()->exists("/node_prefs")) { prefsname = "/node_prefs"; prefslen = readWhole("/node_prefs", prefsbuf, sizeof(prefsbuf)); }
+    if (_store->getPrimaryFS()->exists("/new_prefs")) { prefsname = "/new_prefs"; prefslen = readWhole("/new_prefs", prefsbuf, sizeof(prefsbuf), true); }
+    else if (_store->getPrimaryFS()->exists("/node_prefs")) { prefsname = "/node_prefs"; prefslen = readWhole("/node_prefs", prefsbuf, sizeof(prefsbuf), true); }
 
     // Try to repair identity: if pubkey is corrupt but private key is intact,
     // derive pubkey from private key so the original identity is preserved.
@@ -7535,11 +7658,11 @@ void MyMesh::begin(bool has_display) {
   // ueberschreibt und bleibt erhalten. hashtag/public bleiben off (Geplauder).
   _prefs.msg_store_flash = (1 << BUCKET_DM) | (1 << BUCKET_PRIVATE);
 
-  // DL9SAU 2026-07-21 (#1): Scope-Annotation im Absendernamen bei eingehenden
-  // Messages per Default AN. Zeigt dem Nutzer ohne Konfiguration, ueber welchen
-  // Scope eine Nachricht kam. Wie oben: VOR loadPrefs -> fresh-install=on,
-  // persistierter Wert (auch bewusst off) ueberschreibt + bleibt.
-  _prefs.messages_append_scope_to_name = 1;
+  // DL9SAU 2026-07-21 (#1) / User-Feedback 2026-12-08: Scope-Annotation im
+  // Absendernamen per Default AUS (App zeigt Scopes inzwischen selbst).
+  // Wie oben: VOR loadPrefs -> fresh-install=off, persistierter Wert
+  // (auch bewusst on) ueberschreibt + bleibt.
+  _prefs.messages_append_scope_to_name = 0;
 
   // DL9SAU 2026-07-21 (#3): Advert-Scope-Defaults VOR loadPrefs (append-only-sicher,
   // Default==0 -> kurze Alt-Datei laesst sie auf 0). 0=zero-hop/follow.
@@ -8505,14 +8628,57 @@ void MyMesh::handleCmdFrame(size_t len) {
     int tlen = len - i;
     text[tlen] = 0; // ensure null
 
+    // DL9SAU 2026-12-24: App-Terminal-Interface -> Ausgabe bleibt im
+    // App-Terminal (RESP_CODE_CLI_REPLY). Alles, was der Befehl sonst ueber
+    // pushCompanionMessage / traceCompanion / CLI_CMD_TRACE emitieren wuerde,
+    // wird waehrend des Dispatch in app_term_out umgeleitet -- weder
+    // USB-Serial noch $companion-Channel.
+    char app_term_out[MAX_FRAME_SIZE];
+    app_term_out[0] = 0;
+    char* saved_admin_buf = _admin_reply_buf;
+    size_t saved_admin_max = _admin_reply_max;
+    size_t saved_admin_used = _admin_reply_used;
+    bool saved_admin_active = _admin_capture_active;
+    bool saved_admin_trunc = _admin_capture_truncated;
+    _admin_reply_buf = app_term_out;
+    _admin_reply_max = sizeof(app_term_out);
+    _admin_reply_used = 0;
+    _admin_capture_active = true;
+    _admin_capture_truncated = false;
+    _app_terminal_dispatch = true;
+
+CLI_CMD_TRACE("[cmd] enter tlen=%d text='%s'\n", tlen, text);
     reply_buf[0] = 0;
-    if (!handleCommand(text, 0, reply_buf)) {
+    bool handled = handleCommand(text, 0, reply_buf);
+CLI_CMD_TRACE("[cmd] after handleCommand handled=%d reply='%s'\n", (int)handled, reply_buf);
+    if (!handled) {
       strcat(reply_buf, "Unknown command");   // reply_buf may have cmd prefix from 'text'
     }
     out_frame[0] = RESP_CODE_CLI_REPLY;
-    int rlen = strlen(reply_buf);
-    memcpy(&out_frame[1], reply_buf, rlen);
-    _serial->writeFrame(out_frame, 1 + rlen);
+    int olen = 1;
+    size_t rlen = strlen(reply_buf);
+    if (rlen > (size_t)(MAX_FRAME_SIZE - 1)) rlen = MAX_FRAME_SIZE - 1;
+    if (rlen > 0) {
+      memcpy(&out_frame[olen], reply_buf, rlen);
+      olen += (int)rlen;
+    }
+    size_t slen = strlen(app_term_out);
+    if (slen > 0 && olen < MAX_FRAME_SIZE) {
+      if (olen > 1) out_frame[olen++] = '\n';
+      size_t take = slen;
+      if (take > (size_t)(MAX_FRAME_SIZE - olen)) take = MAX_FRAME_SIZE - olen;
+      memcpy(&out_frame[olen], app_term_out, take);
+      olen += (int)take;
+    }
+CLI_CMD_TRACE("[cmd] writeFrame done olen=%d\n", olen);
+    _serial->writeFrame(out_frame, olen);
+
+    _app_terminal_dispatch = false;
+    _admin_capture_active = saved_admin_active;
+    _admin_reply_buf = saved_admin_buf;
+    _admin_reply_max = saved_admin_max;
+    _admin_reply_used = saved_admin_used;
+    _admin_capture_truncated = saved_admin_trunc;
   } else if (cmd_frame[0] == CMD_SEND_TXT_MSG && len >= 14) {
     // Duty-Cycle Hard-Limit: blockt JEDEN TX inkl. User-Chat (z.B. wenn
     // ein Bot ueber USB zu viel sendet). Schuetzt 10% TX/h auch bei
@@ -9996,19 +10162,51 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     command += 3;
   }
 
+  // DL9SAU 2026-12-27: App-Terminal / Remote-CLI (CMD_RUN_CLI_COMMAND) uebergeht
+  // fuer diese drei Befehle die Upstream-Common*Prefs-Handler. Dort rufen
+  // 'get freq'/'get radio' StrHelper::ftoa() (beobachtet: WDT-Reboot nach ~90s)
+  // und 'gps' greift live auf den GPS-Provider zu. Unsere eigene, feldgetestete
+  // Formatierung (double + %.4f / %.1f, kein _ftoa/ltoa) bzw. der gepruefte
+  // Pref-/LastFix-Status ist im App-Terminal-Pfad WDT-frei.
+  if (strcmp(command, "get freq") == 0) {
+    snprintf(reply, 160, "> %.4f MHz", (double)_prefs.freq);
+    return true;
+  }
+  if (strcmp(command, "get radio") == 0) {
+    snprintf(reply, 160, "> %.4f,%.1f,%u,%u",
+             (double)_prefs.freq, (double)_prefs.bw,
+             (unsigned)_prefs.sf, (unsigned)_prefs.cr);
+    return true;
+  }
+  if (strcmp(command, "gps") == 0) {
+    const char* cur = NULL;
+#if ENV_INCLUDE_GPS == 1
+    cur = sensors.getSettingByKey("gps");
+#endif
+    const char* state = !_prefs.gps_enabled ? "off"
+                      : (cur && cur[0] == '1') ? "on" : "sleeping";
+    snprintf(reply, 160, "> gps %s (%s)", state,
+             _prefs.gps_power_mode == 1 ? "always-on" : "cycle");
+    return true;
+  }
+
   if (_prefs.getRadioPrefs()->handleCommand(command, sender_timestamp, reply)) {  // is radio CLI command?
-    if (_prefs.getRadioPrefs()->isDirty()) { savePrefs(); }
+CLI_CMD_TRACE("[cmd] radio handled, dirty=%d\n", (int)_prefs.getRadioPrefs()->isDirty());
+    if (_prefs.getRadioPrefs()->isDirty()) { requestSavePrefs(); }
+CLI_CMD_TRACE("[cmd] radio requestSavePrefs done\n");
     return true;
   }
 
   if (_prefs.getGpsPrefs()->handleCommand(command, sensors, reply)) {
-    if (_prefs.getGpsPrefs()->isDirty()) { savePrefs(); }
+CLI_CMD_TRACE("[cmd] gps handled, dirty=%d\n", (int)_prefs.getGpsPrefs()->isDirty());
+    if (_prefs.getGpsPrefs()->isDirty()) { requestSavePrefs(); }
+CLI_CMD_TRACE("[cmd] gps requestSavePrefs done\n");
     return true;
   }
 
   // hook for variant-specific CLI processing
   if (board.handleCommand(command, sender_timestamp, reply)) {
-    if (_prefs.isDirty()) { savePrefs(); }
+    if (_prefs.isDirty()) { requestSavePrefs(); }
     return true;
   }
 
@@ -10025,7 +10223,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   if (memcmp(command, "set name ", 9) == 0) {
     if (AdvertDataParser::isValidName(&command[9])) {
       StrHelper::strncpy(_prefs.node_name, &command[9], sizeof(_prefs.node_name));
-      savePrefs();
+      requestSavePrefs();
       strcpy(reply, "OK");
     } else {
       strcpy(reply, "Error, bad chars");
@@ -10045,7 +10243,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   if (memcmp(command, "set buzzer ", 11) == 0) {
     if (strcmp(&command[11], "on") == 0 || strcmp(&command[11], "off") == 0) {
       _prefs.buzzer_quiet = strcmp(&command[11], "off") == 0;
-      savePrefs();
+      requestSavePrefs();
       strcpy(reply, "OK");
     } else {
       strcpy(reply, "Error: state must be on or off");
@@ -10056,20 +10254,20 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
 
   if (memcmp(command, "set pin ", 8) == 0) {
     _prefs.ble_pin = atoi(&command[8]);
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> pin is now %06d", _prefs.ble_pin);
     return true;
   }
   if (strcmp(command, "set ble.name") == 0) {
     _prefs.ble_name[0] = 0;
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> BLE name reset to %s%s (reboot to apply)", BLE_NAME_PREFIX, _prefs.node_name);
     return true;
   }
   if (memcmp(command, "set ble.name ", 13) == 0) {
     if (AdvertDataParser::isValidName(&command[13])) {
       StrHelper::strncpy(_prefs.ble_name, &command[13], sizeof(_prefs.ble_name));
-      savePrefs();
+      requestSavePrefs();
       sprintf(reply, "> BLE name is now %s (reboot to apply)", _prefs.ble_name);
     } else {
       strcpy(reply, "Error, bad chars");
@@ -10088,13 +10286,13 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
 #ifdef ENABLE_WIFI_INTERFACE
   if (memcmp(command, "set wifi.ssid ", 14) == 0) {
     StrHelper::strncpy(_prefs.wifi_ssid, &command[14], sizeof(_prefs.wifi_ssid));
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> wifi.ssid is now %s (set wifi.pwd too, then reboot)", _prefs.wifi_ssid);
     return true;
   }
   if (memcmp(command, "set wifi.pwd ", 13) == 0) {
     StrHelper::strncpy(_prefs.wifi_pwd, &command[13], sizeof(_prefs.wifi_pwd));
-    savePrefs();
+    requestSavePrefs();
     strcpy(reply, "> wifi.pwd updated (reboot to apply)");
     return true;
   }
@@ -10105,7 +10303,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   if (strcmp(command, "set wifi.clear") == 0) {
     _prefs.wifi_ssid[0] = 0;
     _prefs.wifi_pwd[0] = 0;
-    savePrefs();
+    requestSavePrefs();
     strcpy(reply, "> wifi config cleared (reboot to apply)");
     return true;
   }
@@ -10115,7 +10313,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
   if (memcmp(command, "set wifi.enabled ", 17) == 0) {
     _prefs.wifi_enabled = atoi(&command[17]) ? 1 : 0;
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> wifi.enabled is now %d (reboot to apply)", _prefs.wifi_enabled);
     return true;
   }
@@ -10147,13 +10345,44 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
+  // gps_power_mode (0=cycle, 1=always-on) -- Reply-Pfad (App-Befehlsfenster /
+  // Remote-CLI), kein pushCompanionMessage, konsistent mit 'gps power' / get-set.
+  if (strcmp(command, "get gps_power_mode") == 0) {
+    sprintf(reply, "> %u (%s)", (unsigned)_prefs.gps_power_mode,
+            _prefs.gps_power_mode == 1 ? "always-on" : "cycle");
+    return true;
+  }
+  if (memcmp(command, "set gps_power_mode ", 19) == 0) {
+    const char* val = &command[19];
+    uint8_t mode;
+    if (strcmp(val, "0") == 0 || strcmp(val, "cycle") == 0) {
+      mode = 0;
+    } else if (strcmp(val, "1") == 0 || strcmp(val, "always-on") == 0) {
+      mode = 1;
+    } else {
+      strcpy(reply, "Error: gps_power_mode must be 0|1 or cycle|always-on");
+      return true;
+    }
+    _prefs.gps_power_mode = mode;
+    requestSavePrefs();
+    if (mode == 1 && _prefs.gps_enabled) {
+      sensors.setSettingValue("gps", "1");
+      _gps_woke_at_millis = millis();
+      if (_gps_woke_at_millis == 0) _gps_woke_at_millis = 1;
+      _gps_fix_seen_this_wake = false;
+    }
+    sprintf(reply, "> gps_power_mode = %u (%s)", (unsigned)mode,
+            mode == 1 ? "always-on" : "cycle");
+    return true;
+  }
+
   if (memcmp(command, "set adc.multiplier ", 19) == 0) {   // same as CommonCLI
     float mult = atof(&command[19]);
     if (mult < 0.0f || mult > 10.0f) {
       strcpy(reply, "Error, must be from 0 to 10");
     } else if (board.setAdcMultiplier(mult)) {
       _prefs.adc_multiplier = mult;
-      savePrefs();
+      requestSavePrefs();
       if (mult == 0.0f) {
         strcpy(reply, "OK - using default board multiplier");
       } else {
@@ -10191,7 +10420,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
       _prefs.tz_mode = 1; // fixed
       _prefs.tz_offset_min = (int16_t)lroundf(tz * 60.0f);
       _prefs.tz_offset = (float)_prefs.tz_offset_min / 60.0f; // compat mirror
-      savePrefs();
+      requestSavePrefs();
       strcpy(reply, "OK");
     }
     return true;
@@ -10199,19 +10428,19 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
 #ifdef DISPLAY_CLASS
   if (memcmp(command, "set ui.show_clock", 17) == 0) {
     _prefs.ui_show_clock = atoi(&command[17]) ? 1 : 0;
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> now %d", _prefs.ui_show_clock);
     return true;
   }
   if (memcmp(command, "set ui.auto_off_delay", 21) == 0) {
     _prefs.ui_auto_off_delay = atoi(&command[21]);
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> now %d seconds", _prefs.ui_auto_off_delay);
     return true;
   }
   if (memcmp(command, "set ui.backlight_delay", 22) == 0) {
     _prefs.ui_backlight_delay = atoi(&command[22]);
-    savePrefs();
+    requestSavePrefs();
     if (_prefs.ui_backlight_delay >= 0)    
       sprintf(reply, "> now %d seconds", _prefs.ui_backlight_delay);
     else if (_prefs.ui_backlight_delay == -1)
@@ -10222,37 +10451,37 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
   if (memcmp(command, "set ui.backlight_on_keys", 24) == 0) {
     _prefs.ui_backlight_on_keys = atoi(&command[24]);
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> now %d", _prefs.ui_backlight_on_keys);
     return true;
   }
   if (memcmp(command, "set ui.backlight_on_msgs", 24) == 0) {
     _prefs.ui_backlight_on_msgs = atoi(&command[24]);
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> now %d", _prefs.ui_backlight_on_msgs);
     return true;
   }
   if (memcmp(command, "set ui.auto_off_blank", 21) == 0) {
     _prefs.ui_auto_off_blank = atoi(&command[21]);
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> now %d", _prefs.ui_auto_off_blank);
     return true;
   }
   if (memcmp(command, "set ui.auto_off_keep_msgs", 25) == 0) {
     _prefs.ui_auto_off_keep_msgs = atoi(&command[25]);
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> now %d", _prefs.ui_auto_off_keep_msgs);
     return true;
   }
   if (memcmp(command, "set ui.max_partial", 18) == 0) {
     _prefs.ui_max_partial = atoi(&command[18]);
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> now %d (applied at next screen wakeup)", _prefs.ui_max_partial);
     return true;
   }
   if (memcmp(command, "set ui.nd_name", 14) == 0) {
     _prefs.ui_nd_name = atoi(&command[14]);
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> ui.nd_name is now %d", _prefs.ui_nd_name);
     return true;
   }
@@ -10260,7 +10489,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     const char* v = &command[17];
     while (*v == ' ') v++;
     _prefs.ui_gps_action = (memcmp(v, "once", 4) == 0 || memcmp(v, "trigger", 7) == 0 || *v == '1') ? 1 : 0;   // anything else: toggle
-    savePrefs();
+    requestSavePrefs();
     sprintf(reply, "> now %s", _prefs.ui_gps_action ? "once" : "toggle");
     return true;
   }
@@ -10310,6 +10539,22 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 #endif
+
+  // C7: App-Befehlsfenster / Remote-CLI braucht ein kompaktes 'help'
+  // im Reply-Pfad (kein pushCompanionMessage, passt in RESP_CODE_CLI_REPLY).
+  // Ausfuehrliche Hilfe bleibt dem Serial-/Companion-CLI vorbehalten.
+  if (strcmp(command, "help") == 0 || strcmp(command, "?") == 0) {
+    strcpy(reply, "> gps | get freq | get radio | ver | board | reboot | help get | help set");
+    return true;
+  }
+  if (strcmp(command, "help get") == 0) {
+    strcpy(reply, "> get freq|radio|name|ble.name|gps_power_mode|tz.offset|adc.multiplier|ui.*");
+    return true;
+  }
+  if (strcmp(command, "help set") == 0) {
+    strcpy(reply, "> set name|pin|ble.name|radio|af|tx|gps_power_mode|tz.offset|adc.multiplier");
+    return true;
+  }
 
   return false;  // not handled
 }
@@ -10528,6 +10773,10 @@ void MyMesh::checkSerialInterface() {
 }
 
 void MyMesh::loop() {
+  // 2026-12-24: verzögerte Prefs-Persistenz aus CLI-Kommandos (BLE-Callback
+  // darf kein LittleFS schreiben) hier im normalen loop-Task ausfuehren.
+  flushPendingPrefsSave();
+
   // Track millis() wraps so a long uptime can be displayed as "> 49d"
   // instead of silently rolling back to "0m 0s".
   {
@@ -11668,6 +11917,19 @@ void MyMesh::updateMotionTracking() {
     return;
   }
 
+  double cur_lat = ((double)loc->getLatitude()) / 1000000.0;
+  double cur_lon = ((double)loc->getLongitude()) / 1000000.0;
+
+  // DL9SAU 2026-12-25: Plausibilitaet VOR dem Fix-Flag. RMC 'A' / nmea.isValid()
+  // meldet nur "der Empfaenger hat einen Fix", nicht ob die Koordinaten
+  // brauchbar sind (Airoha lieferte z.B. lon=-1041.96). Bei Muell-Koordinaten
+  // darf dieser Wake-Cycle NICHT als "Fix gesehen" gelten: manageGpsPower()
+  // wuerde das Modul sonst vorzeitig schlafen legen statt auf eine plausible
+  // Position zu warten, und _gps_had_fix_ever wuerde den 10-min-Cold-Start-
+  // Cycle beenden. Zeit-Sync laeuft unabhaengig weiter (MicroNMEALocationProvider
+  // ::updateTime() nutzt nmea.isValid() + getTimestamp() direkt).
+  if (!isValidGpsCoord(cur_lat, cur_lon)) return;
+
   // Mark this wake cycle as having seen a real position fix — manageGpsPower()
   // uses this to decide if it's safe to power the module down again.
   _gps_fix_seen_this_wake = true;
@@ -11676,9 +11938,6 @@ void MyMesh::updateMotionTracking() {
     unsigned long now = millis();
     _gps_last_fix_at_millis = (now == 0) ? 1 : now;
   }
-
-  double cur_lat = ((double)loc->getLatitude()) / 1000000.0;
-  double cur_lon = ((double)loc->getLongitude()) / 1000000.0;
 
   // DL9SAU 2026-07-21: Live-Fix SOFORT nach sensors.node_lat/lon/alt spiegeln.
   // EnvironmentSensorManager::loop() aktualisiert node_lat nur GEDROSSELT
@@ -11865,7 +12124,7 @@ void MyMesh::doPeriodicZeroHopAdvert(bool force_unscoped) {
                  millis(), (int)_is_moving, (int)scoped);
     traceCompanion(TRACE_ADVERTS, "[adv] periodic moving=%d scope=%s",
                    (int)_is_moving,
-                   !scoped ? "unscoped" : (_prefs.advert_periodic_scope == 2 ? "region" : "local"));
+                   !scoped ? "no" : (_prefs.advert_periodic_scope == 2 ? "#region" : "#local"));
   }
 }
 
@@ -14506,6 +14765,7 @@ void MyMesh::brApplyField(uint8_t block_type, const char* key,
         if (strcmp(buf, "follow") == 0) { *dst = follow_val; return true; }
         if (strcmp(buf, "off") == 0)    { *dst = off_val;    return true; }
         if (strcmp(buf, "max") == 0)    { *dst = follow_val; return true; }
+        if (strcmp(buf, "direct") == 0) { *dst = CH_HOPS_DIRECT; return true; }
         // numerischer String
         *dst = (uint8_t)atoi(buf);
         return true;
@@ -14756,7 +15016,7 @@ void MyMesh::brApplyField(uint8_t block_type, const char* key,
       if (!eq) { _br_skipped++; return; }
       *eq = 0;
       int cap = atoi(eq + 1);
-      if (cap < 0 || cap > 63) { _br_skipped++; return; }
+      if (cap < 0 || !chHopsCapValid((uint8_t)cap)) { _br_skipped++; return; }
       // Nur hashtag-Channels (mit '#' prefix) sind extern restaurierbar.
       if (raw[0] != '#') {
         _br_skipped++;
@@ -14785,7 +15045,7 @@ void MyMesh::brApplyField(uint8_t block_type, const char* key,
       if (!eq) { _br_skipped++; return; }
       *eq = 0;
       int cap = atoi(eq + 1);
-      if (cap < 0 || cap > 63) { _br_skipped++; return; }
+      if (cap < 0 || !chHopsCapValid((uint8_t)cap)) { _br_skipped++; return; }
       uint32_t h = fnv1a32_cstr(raw);
       if (!channelHopsUpsert(_prefs, h, (uint8_t)cap, 0, 0, raw)) {
         _br_errors++;
@@ -15338,6 +15598,35 @@ void MyMesh::bleManualToggleFromMenu() {
 
 void MyMesh::pushCompanionMessage(const char* text) {
   if (text == NULL || text[0] == 0) return;
+  // Wunschliste 52 (2026-06-10) + App-Terminal-Capture (2026-12-24):
+  // Capture hat Vorrang vor ALLEN Ausgabeschienen (WRAP-Split, USB-Serial-
+  // Mirror, Scheduled-Fallback, Companion-Batch). Statt App-Push wird in
+  // den vom Caller gestellten Reply-Buffer konkateniert (newline-getrennt):
+  // REQ_TYPE_ADMIN_CMD und CMD_RUN_CLI_COMMAND (App-Terminal).
+  if (_admin_capture_active && _admin_reply_buf && _admin_reply_max > 1) {
+    size_t tl = strlen(text);
+    if (_admin_capture_truncated) return;
+    size_t need = tl + (_admin_reply_used > 0 ? 1 : 0);
+    if (_admin_reply_used + need + 1 > _admin_reply_max) {
+      // overflow -- truncate (Buffer zu klein)
+      _admin_capture_truncated = true;
+      const char* trunc = "[...]";
+      size_t avail = (_admin_reply_max > _admin_reply_used + 1)
+                     ? (_admin_reply_max - _admin_reply_used - 1) : 0;
+      if (avail >= 6) {
+        if (_admin_reply_used > 0) _admin_reply_buf[_admin_reply_used++] = '\n';
+        memcpy(_admin_reply_buf + _admin_reply_used, trunc, 5);
+        _admin_reply_used += 5;
+      }
+      _admin_reply_buf[_admin_reply_used] = 0;
+      return;
+    }
+    if (_admin_reply_used > 0) _admin_reply_buf[_admin_reply_used++] = '\n';
+    memcpy(_admin_reply_buf + _admin_reply_used, text, tl);
+    _admin_reply_used += tl;
+    _admin_reply_buf[_admin_reply_used] = 0;
+    return;
+  }
   // 2026-07-09: Auto-Umbruch gegen Truncation. Lange Hilfe-/Usage-Texte wurden
   // am companion-Cap (~136 Byte, board-abhaengig) abgeschnitten. Hier wort- und
   // zeilenweise in <=WRAP-Byte-Stuecke splitten und JEDES Stueck erneut pushen
@@ -15474,33 +15763,6 @@ void MyMesh::pushCompanionMessage(const char* text) {
         no_progress_until = millis() + 250;  // reset bei Fortschritt
       }
     }
-    return;
-  }
-  // Wunschliste 52: Admin-Capture-Mode. Statt App-Push: in Reply-Buffer
-  // konkatenieren (newline-getrennt). Wird im REQ_TYPE_ADMIN_CMD-Handler
-  // aktiviert + nachher gelesen.
-  if (_admin_capture_active && _admin_reply_buf && _admin_reply_max > 1) {
-    size_t tl = strlen(text);
-    if (_admin_capture_truncated) return;
-    size_t need = tl + (_admin_reply_used > 0 ? 1 : 0);
-    if (_admin_reply_used + need + 1 > _admin_reply_max) {
-      // overflow -- truncate (Buffer zu klein)
-      _admin_capture_truncated = true;
-      const char* trunc = "[...]";
-      size_t avail = (_admin_reply_max > _admin_reply_used + 1)
-                     ? (_admin_reply_max - _admin_reply_used - 1) : 0;
-      if (avail >= 6) {
-        if (_admin_reply_used > 0) _admin_reply_buf[_admin_reply_used++] = '\n';
-        memcpy(_admin_reply_buf + _admin_reply_used, trunc, 5);
-        _admin_reply_used += 5;
-      }
-      _admin_reply_buf[_admin_reply_used] = 0;
-      return;
-    }
-    if (_admin_reply_used > 0) _admin_reply_buf[_admin_reply_used++] = '\n';
-    memcpy(_admin_reply_buf + _admin_reply_used, text, tl);
-    _admin_reply_used += tl;
-    _admin_reply_buf[_admin_reply_used] = 0;
     return;
   }
   // DL9SAU 2026-07-17: waehrend Command-Dispatch die Ausgabe BATCHEN -- viele
@@ -16140,6 +16402,28 @@ void MyMesh::noteCoalesceConfirm(bool is_dm, uint32_t key_hash,
     if (e.is_dm == is_dm && e.key_hash == key_hash && e.text_hash == text_hash) {
       e.confirm_key = confirm_key;
       e.ch_idx = (int8_t)ch_idx;   // Channel-Index fuer [deliv]-Namen (Channel), -1 = DM
+      // Echo-Channel-Cache: ueberlebt dropCoalesceByConfirm, damit auch
+      // spaetere Repeat-Echos den exakten Channel statt hash[0] auflösen.
+      if (!is_dm && confirm_key != 0 && ch_idx >= 0) {
+        const unsigned long now = millis();
+        int slot = -1;
+        for (int k = 0; k < ECHO_CHANNEL_N; k++) {
+          if (_echo_channels[k].confirm_key == confirm_key) { slot = k; break; }
+        }
+        if (slot < 0) {
+          unsigned long oldest = 0;
+          for (int k = 0; k < ECHO_CHANNEL_N; k++) {
+            if (_echo_channels[k].confirm_key == 0) { slot = k; break; }
+            if (slot < 0 || (long)(now - _echo_channels[k].at_millis) > (long)oldest) {
+              slot = k;
+              oldest = (long)(now - _echo_channels[k].at_millis);
+            }
+          }
+        }
+        _echo_channels[slot].confirm_key = confirm_key;
+        _echo_channels[slot].ch_idx = (int8_t)ch_idx;
+        _echo_channels[slot].at_millis = now;
+      }
       return;
     }
   }
@@ -16329,11 +16613,11 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       pushCompanionMessage("!!: kein vorheriger Befehl.");
       return;
     }
-    char echo[160];
+    char echo[290];
     snprintf(echo, sizeof(echo), "!! %s", _cli_last_cmd);
     pushCompanionMessage(echo);
     // Rekursiv aufrufen -- der recall speichert sich selbst nicht.
-    char tmp[128];
+    char tmp[280];
     StrHelper::strzcpy(tmp, _cli_last_cmd, sizeof(tmp));
     handleCompanionCommand(tmp);
     return;
@@ -16356,7 +16640,7 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
   // "chatname custom <Name>") rechnen den Offset im lowercase-Buffer aus
   // und greifen damit in raw_cmd.
   const char* raw_cmd = cmd;
-  char lower[200];
+  char lower[280];
   size_t L = strlen(cmd);
   if (L >= sizeof(lower)) L = sizeof(lower) - 1;
   for (size_t k = 0; k < L; k++) {
@@ -16397,7 +16681,7 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
     {"messages", false}, {"log", false}, {"channels", false},
     {"clear", true},
     {"contact", false}, {"backup", false}, {"save", false}, {"discover", false},
-    {"ch.hops", false},
+    {"send", false}, {"ch.hops", false},
     {"remote", false}, {"bluetooth", false}, {"filter", false}, {"serial-cli", false},
     // Wunschliste 88 Phase 1 (2026-06-20): at / cron Scheduler.
     {"at", false}, {"cron", false},
@@ -16643,12 +16927,13 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       }
       if (topic_prefix_match(topic, "scope")) {
         pushCompanionMessage(
-          "scope: vier Bereiche.");
+          "scope: fuenf Bereiche.");
         pushCompanionMessage(
           "1) Send-Hierarchie ('scope use', 'help scope use')\n"
           "2) Registry (scope list/add/remove/info/regions)\n"
           "3) Repeater-Policy ('scope repeater', 'help scope repeater')\n"
-          "4) Per-Eintrag ('scope <name> ...')");
+          "4) Per-Eintrag ('scope <name> ...')\n"
+          "5) Unscoped-Channel ('scope channel', 'help scope channel')");
         pushCompanionMessage(
           "Sende-Hierarchie fuer eigene Flood-Pakete:\n"
           "  override > default-oder-geo (gemaess scope use auto)");
@@ -16672,6 +16957,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         pushCompanionMessage(
           "scope override clear\n"
           "  loescht override");
+        pushCompanionMessage(
+          "scope channel no-scope <direct|flood>\n"
+          "  Channel-Msgs OHNE Scope: direct (Default)\n"
+          "  = Zero-Hop, flood = klassisches Flood.");
         pushCompanionMessage(
           "Registry (Liste A - bekannte Scopes):");
         pushCompanionMessage(
@@ -16780,7 +17069,9 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         pushCompanionMessage(
           "  filter text drop|keep <action>\n"
           "<action> = add <pat> | remove <pat|idx>\n"
-          "         | list | clear");
+          "         | list | clear\n"
+          "         | disable <pat|idx>\n"
+          "         | enable <pat|idx>");
         pushCompanionMessage(
           "scope-Filter: eigene Syntax, s.u.");
         pushCompanionMessage(
@@ -16794,7 +17085,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           "  text   drop      add <pat>\n"
           "    exempt-channel <liste>");
         pushCompanionMessage(
-          "Nachtraegliches Aendern: remove + neu add.");
+          "Temporaer aus statt loeschen:\n"
+          "  <...> disable <idx|pat>  -> (off)\n"
+          "  <...> enable  <idx|pat>  -> aktiv\n"
+          "  Liste zeigt '(off)' an.");
         pushCompanionMessage(
           "Shortcut: alle Pattern je Typ:\n"
           "  filter <sender|text> on-channel <liste>\n"
@@ -16818,15 +17112,26 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           "-- matcht dann nur 'ping!'. Innere bleiben\n"
           "immer ('foo.bar', URLs).");
         pushCompanionMessage(
-          "Mehrwort braucht Quotes:\n"
+          "Pattern mit mehreren Woertern in\n"
+          "Anfuehrungszeichen (\") setzen:\n"
           "  text drop add \"erstes zweites\"\n"
-          "  sender drop name add \"foo bar*\"\n"
-          "2. Wort ohne Quote = Modifier-Versuch.");
+          "  sender drop name add \"foo bar*\"");
+        pushCompanionMessage(
+          "Ohne Quotes wird das 2. Wort als\n"
+          "Modifier (on-channel ...) gelesen.");
         pushCompanionMessage(
           "'*' wirkt NUR am Wortrand (foo*/*foo).\n"
           "Mitten im Wort ist '*' literal, und '*'\n"
           "ueberbrueckt keine Leerzeichen (dafuer Quotes).\n"
           "Pattern testen: filter test <pattern> <text>");
+        pushCompanionMessage(
+          "Beispiel http(s)-Links (Public):\n"
+          "  filter text drop add https://* on-channel Public\n"
+          "  filter text drop add http://* on-channel Public\n"
+          "  (oder *example.com* fuer eine Domain)");
+        pushCompanionMessage(
+          "Nicht moeglich: http*://*example.com\n"
+          "('*' mitten im Token ist literal).");
         pushCompanionMessage(
           "Komma-Listen erlaubt bei:\n"
           "  scope add: #de,#europe,unscoped\n"
@@ -16862,7 +17167,9 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           "    <idx[,idx...]|scope-name>\n"
           "    profile <display|repeat|complete>\n"
           "    | on-channels|exempt-channels\n"
-          "      <chans|clear|leer=flip>");
+          "      <chans|clear|leer=flip>\n"
+          "  filter scope drop|keep\n"
+          "    disable|enable <idx|scope-name>");
         pushCompanionMessage(
           "Achsen unabhaengig kombinierbar:\n"
           "  add #de on-channels Public profile display\n"
@@ -16879,10 +17186,11 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           "ch.hops: per-Channel Repeat-Cap fuer\n"
           "  PAYLOAD_TYPE_GRP_TXT/GRP_DATA-Pakete.");
         pushCompanionMessage(
-          "  set ch.hops <name> <clear|off|N>\n"
-          "    clear = Cap entfernen (-> Default/flood_max)\n"
-          "    off   = nicht repeaten\n"
-          "    1..63 = expliziter Cap");
+          "  set ch.hops <name> <clear|off|direct|N>\n"
+          "    clear  = Cap entfernen (-> flood_max)\n"
+          "    off    = nicht repeaten\n"
+          "    direct = nur Hop-0 1x repeaten\n"
+          "    1..63  = Drop wenn path_hash > N");
         pushCompanionMessage(
           "  get ch.hops <name>\n"
           "  ch.hops status -- aktive Caps\n"
@@ -16938,7 +17246,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           "GPS-Profile\n"
           "  gps_profile (0=full, 1=position-only,\n"
           "               2=time-only)\n"
-          "  gps_lead_secs (Sek, 30..7776000)");
+          "  gps_lead_secs (Sek, 30..7776000)\n"
+          "  gps_power_mode (0=cycle, 1=always-on)");
         pushCompanionMessage(
           "Battery + USB-Power:\n"
           "  batt_chemistry (none|lion|lipo|lifepo4),\n"
@@ -17140,7 +17449,7 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       }
       if (topic_prefix_match(topic, "messages")) {
         pushCompanionMessage(
-          "messages (no arg):\n"
+          "messages | messages list:\n"
           "  Status pro bucket.\n"
           "  z.B. 2/24 = 2 neue\n"
           "  Nachrichten von max 24.\n"
@@ -17610,6 +17919,36 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         );
         return;
       }
+      if (topic_prefix_match(topic, "send")) {
+        pushCompanionMessage(
+          "send [absender%]channel[@scope] text\n"
+          "  Channel-Text senden; Channel-Name\n"
+          "  exakt wie in 'channels' (z.B. Public,\n"
+          "  #test) -- case-sensitive.\n"
+          "  Absender optional: host1% oder\n"
+          "  \"server 1\"%; Default: eigener\n"
+          "  Kurzname (chatname).");
+        pushCompanionMessage(
+          "  @scope: '#' strippen, lowercase,\n"
+          "    z.B. @local, @#local, @de.\n"
+          "  @direct/@direkt/@norepeat/\n"
+          "    @no-repeat: Zero-Hop (kein Pfad).\n"
+          "  @geo: Geo-Auto; @region: Regional.\n"
+          "  @unscoped (auch @#unscoped):\n"
+          "    kein Scope; Routing nach\n"
+          "    'scope channel no-scope'\n"
+          "    (direct = Zero-Hop | flood).\n"
+          "  ohne @: konfigurierter Default-Scope.");
+        pushCompanionMessage(
+          "  \\n und \\r im Text = Zeilenumbruch,\n"
+          "  \\\\ = literales Backslash. Max 160 B.\n"
+          "  Siehe auch 'help magic-scopes'.");
+        pushCompanionMessage(
+          "Beispiel:\n"
+          "  send host1%Public@local A\\nB\n"
+          "  send \"server 1\"%Public@unscoped Hallo");
+        return;
+      }
       pushCompanionMessage(
         "(kein Help-Eintrag fuer dieses Topic)\n"
         "Tipp: fuer set-keys liefert 'set <key>' (ohne Wert)\n"
@@ -17643,7 +17982,7 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
     );
     pushCompanionMessage(
       "  path, prefs, reboot, reformat, remote, repeater,\n"
-      "  save, scope, sensors, serial-cli, set, shutdown,"
+      "  save, scope, send, sensors, serial-cli, set, shutdown,"
     );
     pushCompanionMessage(
       "  stats, stats-core, stats-packets, stats-radio,\n"
@@ -18833,9 +19172,21 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       pushCompanionMessage(block1);
       // DL9SAU 2026-06-17: Source-Hinweis ob pos LIVE / LAST-FIX /
       // PREFS ist (User-Frage aus sensors-Refactor).
+      // DL9SAU 2026-12-25: loc_valid ist nur das NMEA-Flag (RMC 'A'); bei
+      // Flag ohne plausible Koordinaten das explizit anzeigen statt eine
+      // ungueltige Live-Position vorzutaeuschen.
+      bool pos_plausible = false;
+      if (loc_valid) {
+        LocationProvider* loc = sensors.getLocationProvider();
+        if (loc) {
+          pos_plausible = isValidGpsCoord(((double)loc->getLatitude()) / 1000000.0,
+                                          ((double)loc->getLongitude()) / 1000000.0);
+        }
+      }
       const char* pos_src;
       if (!_prefs.gps_enabled)        pos_src = "PREFS-set";
-      else if (loc_valid)             pos_src = "LIVE";
+      else if (pos_plausible)         pos_src = "LIVE";
+      else if (loc_valid)             pos_src = "NMEA fix / bad pos";
       else if (_gps_had_fix_ever)     pos_src = "LAST-FIX";
       else                            pos_src = "PREFS (no fix yet)";
       // Wunschliste 87 Refactor: formatDurationCompact statt 4 if-Zweige.
@@ -20352,6 +20703,231 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
     return;
   }
 
+  // ---------- send [absender%]channel[@scope] text ----------------------
+  // DL9SAU 2026-12-26: Channel-Text direkt per CLI senden, mit demselben
+  // Send-Pfad wie die Companion-App (sendGroupMessage -> sendFloodScoped).
+  // Header (Absender/Channel/Scope) ist case-sensitive bzw. wird nur beim
+  // Scope normalisiert -> bewusst aus raw_cmd parsen, nicht aus lower[].
+  if (starts_with_word(cmd, "send")) {
+    const char* p = raw_cmd;
+    while (*p == ' ' || *p == '\t') p++;
+    while (*p && *p != ' ' && *p != '\t') p++;  // 'send' ueberspringen
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) { handleCompanionCommand("help send"); return; }
+
+    // Absender: "server 1"%... (Quotes) oder host1%... ; ohne '%' -> eigener
+    // Kurzname. Max 24 Zeichen: sendGroupMessage hängt ": " an und schreibt
+    // in temp[5+MAX_TEXT_LEN+32] via sprintf (Puffer-Sicherheit).
+    char sender[25];
+    bool have_sender = false;
+    if (*p == '"') {
+      const char* q = strchr(p + 1, '"');
+      if (!q) { pushCompanionMessage("send: schliessendes '\"' fehlt."); return; }
+      size_t n = (size_t)(q - (p + 1));
+      if (n == 0 || n >= sizeof(sender)) {
+        pushCompanionMessage("send: Absender leer oder zu lang (max 24)."); return;
+      }
+      memcpy(sender, p + 1, n); sender[n] = 0;
+      have_sender = true;
+      p = q + 1;
+      if (*p != '%') {
+        pushCompanionMessage("send: nach \"absender\" muss '%' folgen."); return;
+      }
+      p++;
+    } else {
+      const char* pct = NULL;
+      for (const char* s = p; *s && *s != ' ' && *s != '\t'; s++) {
+        if (*s == '%') { pct = s; break; }
+      }
+      if (pct) {
+        size_t n = (size_t)(pct - p);
+        if (n == 0 || n >= sizeof(sender)) {
+          pushCompanionMessage("send: Absender leer oder zu lang (max 24)."); return;
+        }
+        memcpy(sender, p, n); sender[n] = 0;
+        have_sender = true;
+        p = pct + 1;
+      }
+    }
+    if (!have_sender) copyShortSenderName(sender, sizeof(sender));
+
+    // channel[@scope] (ein Token); Channel-Name exakt case-sensitive.
+    const char* tok = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    size_t toklen = (size_t)(p - tok);
+    const char* at = NULL;
+    for (size_t k = 0; k < toklen; k++) {
+      if (tok[k] == '@') { at = tok + k; break; }
+    }
+    size_t chlen = at ? (size_t)(at - tok) : toklen;
+    char chan_name[32];
+    if (chlen == 0 || chlen >= sizeof(chan_name)) {
+      pushCompanionMessage("Usage: send [absender%]channel[@scope] text"); return;
+    }
+    memcpy(chan_name, tok, chlen); chan_name[chlen] = 0;
+
+    char scope_name[32]; scope_name[0] = 0;
+    bool want_unscoped = false;
+    if (at) {
+      size_t salen = toklen - chlen - 1;
+      if (salen == 0) {
+        pushCompanionMessage("send: '@' ohne Scope-Name."); return;
+      }
+      char scope_arg[40];
+      memcpy(scope_arg, at + 1, salen); scope_arg[salen] = 0;
+      if (strcasecmp(scope_arg, "unscoped") == 0
+          || strcasecmp(scope_arg, "#unscoped") == 0) {
+        want_unscoped = true;
+      } else if (!normalizeScopeName(scope_arg, scope_name, sizeof(scope_name))) {
+        pushCompanionMessage("send: ungueltiger Scope-Name (nur a-z0-9-_)."); return;
+      }
+    }
+
+    // Text: \\n und \\r sind Synonyme fuer Zeilenumbruch, \\\\ fuer '\\'.
+    while (*p == ' ' || *p == '\t') p++;
+    char text[MAX_TEXT_LEN];
+    size_t tlen = 0;
+    for (; *p && tlen + 1 < sizeof(text); p++) {
+      if (*p == '\\' && (p[1] == 'n' || p[1] == 'r')) {
+        text[tlen++] = '\n'; p++;
+      } else if (*p == '\\' && p[1] == '\\') {
+        text[tlen++] = '\\'; p++;
+      } else {
+        text[tlen++] = *p;
+      }
+    }
+    text[tlen] = 0;
+    if (tlen == 0) {
+      pushCompanionMessage("send: Text fehlt."); return;
+    }
+
+    int ch_idx = -1;
+    for (int i = 0; i < MAX_GROUP_CHANNELS; i++) {
+      ChannelDetails chd;
+      if (getChannel(i, chd) && chd.name[0] && strcmp(chd.name, chan_name) == 0) {
+        ch_idx = i; break;
+      }
+    }
+    if (ch_idx < 0) {
+      char r[100];
+      snprintf(r, sizeof(r), "send: Channel '%s' nicht gefunden (case-sensitive).",
+               chan_name);
+      pushCompanionMessage(r);
+      return;
+    }
+    if (dutyHardReached()) {
+      pushCompanionMessage("send: TX-Duty-Hardlimit -- nicht gesendet."); return;
+    }
+    ChannelDetails chd;
+    getChannel(ch_idx, chd);
+    uint32_t msg_timestamp = getRTCClock()->getCurrentTime();
+    uint32_t ch_key = fnv1a32((const char*)chd.channel.secret, PUB_KEY_SIZE);
+    uint32_t txt_key = fnv1a32(text, tlen);
+    msg_timestamp = resendCoalesce(/*is_dm=*/false, ch_key, txt_key,
+                                   msg_timestamp, /*attempt=*/nullptr);
+    // Temporaerer Scope-Override (identisch zum App-Send / Reply-Scope):
+    // ohne '@' -> Default-Scope; '@unscoped' -> kein Scope; '@name' -> #name.
+    TransportKey saved_send_scope = send_scope;
+    bool saved_send_unscoped = send_unscoped;
+    memset(send_scope.key, 0, sizeof(send_scope.key));
+    send_unscoped = false;
+    if (want_unscoped) {
+      send_unscoped = true;
+    } else if (scope_name[0]) {
+      char tag[40];
+      snprintf(tag, sizeof(tag), "#%s", scope_name);
+      TransportKeyStore tmp;
+      tmp.getAutoKeyFor(0, tag, send_scope);
+    }
+    uint32_t sent_pkt_hash = 0;
+    bool send_ok = sendGroupMessage(msg_timestamp, chd.channel, sender,
+                                    text, (int)tlen, &sent_pkt_hash);
+    send_scope = saved_send_scope;
+    send_unscoped = saved_send_unscoped;
+    if (!send_ok) {
+      pushCompanionMessage("send: Senden fehlgeschlagen."); return;
+    }
+    if (sent_pkt_hash) noteCoalesceConfirm(/*is_dm=*/false, ch_key, txt_key,
+                                           sent_pkt_hash, ch_idx);
+    // Anzeige: den TATS AECHLICH wirksamen Scope samt Bedeutung zeigen --
+    // Magic-Keywords (#direct/#unscoped/#geo) zuerst aufloesen, dann den
+    // konkreten Regionsnamen (gleiche Reihenfolge wie sendFloodScoped).
+    char eff_label[64];
+    eff_label[0] = 0;
+    const char* prefix = "";
+    bool eff_done = false;
+    TransportKey eff;
+    if (want_unscoped) {
+      snprintf(eff_label, sizeof(eff_label), "unscoped (%s)",
+               _unscoped_channel_direct ? "direct" : "flood");
+      eff_done = true;
+    } else {
+      if (scope_name[0]) eff = send_scope;
+      else if (!resolveDefaultOrGeo(eff)) memset(eff.key, 0, sizeof(eff.key));
+      MagicScope ms = detectMagicScope(eff);
+      if (ms == MS_DIRECT) {
+        strcpy(eff_label, "direct (zero-hop)");
+        eff_done = true;
+      } else if (ms == MS_UNSCOPED) {
+        strcpy(eff_label, "unscoped (flood)");
+        eff_done = true;
+      } else if (ms == MS_GEO) {
+        TransportKey geo_eff;
+        if (chooseGeoFallbackScope(geo_eff)) {
+          eff = geo_eff; prefix = "geo -> ";
+        } else {
+          strcpy(eff_label, "geo -> zero-hop (kein Fix)");
+          eff_done = true;
+        }
+      }
+    }
+    if (!eff_done) {
+      if (eff.isNull()) {
+        snprintf(eff_label, sizeof(eff_label), "unscoped (%s)",
+                 _unscoped_channel_direct ? "direct" : "flood");
+      } else {
+        const char* nm = NULL;
+        if (!prefix[0] && _prefs.default_scope_name[0]
+            && memcmp(eff.key, _prefs.default_scope_key, 16) == 0) {
+          nm = _prefs.default_scope_name;
+        } else {
+          for (int k = 0; k < _buildin_keys_count
+                          && k < SCOPE_BUILDIN_KEY_CACHE_MAX; k++) {
+            if (memcmp(eff.key, _buildin_keys[k].key, 16) == 0) {
+              const char* rn = NULL;
+              if (dl9sau_get_region((size_t)k, &rn, NULL, NULL, NULL, NULL)) nm = rn;
+              break;
+            }
+          }
+          if (!nm) {
+            for (int k = 0; k < _prefs.scope_extras_count && k < SCOPE_EXTRAS_SLOTS; k++) {
+              char tag[40];
+              snprintf(tag, sizeof(tag), "#%s", _prefs.scope_extras[k].name);
+              TransportKey kk; TransportKeyStore tmp;
+              tmp.getAutoKeyFor(0, tag, kk);
+              if (memcmp(eff.key, kk.key, 16) == 0) {
+                nm = _prefs.scope_extras[k].name; break;
+              }
+            }
+          }
+        }
+        bool via_geo = (!prefix[0] && !scope_name[0]
+                        && _prefs.default_scope_name[0]
+                        && (strcasecmp(_prefs.default_scope_name, "geo") == 0
+                            || strcasecmp(_prefs.default_scope_name, "#geo") == 0));
+        char hex[7];
+        if (!nm) { mesh::Utils::toHex(hex, eff.key, 3); nm = hex; }
+        snprintf(eff_label, sizeof(eff_label), "%s#%s%s",
+                 prefix, nm, via_geo ? " (via #geo)" : "");
+      }
+    }
+    char r[190];
+    snprintf(r, sizeof(r), "OK - send an %s (from=%s, scope=%s)",
+             chd.name, sender, eff_label);
+    pushCompanionMessage(r);
+    return;
+  }
+
   if (starts_with_word(cmd, "ch.hops")) {
     const char* arg = strchr(cmd, ' ');
     if (arg) { while (*arg == ' ' || *arg == '\t') arg++; }
@@ -20364,7 +20940,9 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       return;
     }
 
-    if (strcmp(arg, "status") == 0) {
+    // 'list' Alias auf 'status' (Konsistenz mit 'filter list' / 'scope list').
+    // Ein Channel namens 'list' bleibt via 'ch.hops list <wert>' erreichbar.
+    if (strcmp(arg, "status") == 0 || strcmp(arg, "list") == 0) {
       int n_shown = 0;
       char buf[200]; size_t buf_used = 0;
       auto flush_b = [&](bool force) {
@@ -20400,6 +20978,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         char dfld[64]; utf8Field(dfld, sizeof(dfld), display, 20, true);
         char line[80];
         if (cap == 0) snprintf(line, sizeof(line), "  %s = 0 hops (off, nicht repeated)", dfld);
+        else if (cap == CH_HOPS_DIRECT)
+          snprintf(line, sizeof(line), "  %s = direct (nur Hop-0, 1x repeated)", dfld);
         else          snprintf(line, sizeof(line), "  %s = %u hops", dfld, (unsigned)cap);
         add_b(line);
         n_shown++;
@@ -20415,6 +20995,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         char line[80];
         if (en.cap == 0)
           snprintf(line, sizeof(line), "  %s = 0 hops (off, nicht repeated)", dfld);
+        else if (en.cap == CH_HOPS_DIRECT)
+          snprintf(line, sizeof(line), "  %s = direct (nur Hop-0, 1x repeated)", dfld);
         else
           snprintf(line, sizeof(line), "  %s = %u hops", dfld, (unsigned)en.cap);
         add_b(line);
@@ -20431,6 +21013,9 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         else if (_prefs.flood_max_unknown_chan == 0)
           snprintf(line, sizeof(line),
                    "  <unknown channels>   = 0 hops (off, nicht repeated)");
+        else if (_prefs.flood_max_unknown_chan == CH_HOPS_DIRECT)
+          snprintf(line, sizeof(line),
+                   "  <unknown channels>   = direct (nur Hop-0, 1x repeated)");
         else
           snprintf(line, sizeof(line), "  <unknown channels>   = %u hops",
                    (unsigned)_prefs.flood_max_unknown_chan);
@@ -21134,7 +21719,11 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
   if (starts_with_word(cmd, "messages")) {
     const char* arg = strchr(cmd, ' ');
     if (arg) { while (*arg == ' ' || *arg == '\t') arg++; }
-    if (!arg || *arg == 0) {
+    // 'list' Alias auf die implizite Liste ohne Argument.
+    bool want_list = (!arg || *arg == 0
+                      || (strncmp(arg, "list", 4) == 0
+                          && (arg[4] == 0 || arg[4] == ' ' || arg[4] == '\t')));
+    if (want_list) {
       // Status-Output -- gruppiert in 2 BLE-Messages.
       // Message 1: persoenliche Buckets (DM, $companion)
       // Message 2: Gruppen-Channels (public, hashtag, private)
@@ -21296,7 +21885,7 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       return;
     }
     pushCompanionMessage("Usage:\n"
-                         "  messages\n"
+                         "  messages | messages list\n"
                          "  messages flash <type> on|off\n"
                          "  messages limit <type> <N>\n"
                          "  messages clear <type|all>");
@@ -21844,7 +22433,7 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         "Usage filter sender:\n"
         "  filter sender drop|keep name <act>\n"
         "  <act> = add <pat> [chan-args]\n"
-        "        | remove <pat|idx>\n"
+        "        | remove|disable|enable <pat|idx>\n"
         "        | list | clear");
       hline(
         "Usage filter text:\n"
@@ -21867,7 +22456,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         "  -- wirkung: [profile display|repeat|complete]\n"
         "  Default: alle Channels, complete (beide).");
       hline(
-        "  filter scope drop|keep remove|list|clear\n"
+        "  filter scope drop|keep\n"
+        "    remove|disable|enable|list|clear\n"
         "  filter scope on-channel|exempt-channel\n"
         "    <chans|clear>  (Shortcut alle Patterns)");
       hline(
@@ -21989,9 +22579,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         for (uint8_t i = 0; i < cnt && i < max_slots; i++) {
           const char* pfx = (arr[i].flags & 0x01) ? "^" : "";
           const char* sfx = (arr[i].flags & 0x02) ? "$" : "";
-          char hdr_l[80];
-          snprintf(hdr_l, sizeof(hdr_l), "  %u: %s%s%s",
-                   (unsigned)(i+1), pfx, arr[i].pattern, sfx);
+          const char* off_s = (arr[i].flags & FILTER_FLAG_DISABLED) ? " (off)" : "";
+          char hdr_l[90];
+          snprintf(hdr_l, sizeof(hdr_l), "  %u: %s%s%s%s",
+                   (unsigned)(i+1), pfx, arr[i].pattern, sfx, off_s);
           acc_line(hdr_l);
           if (c_on[i] != 0 || c_ex[i] != 0) {
             uint64_t m = c_on[i] ? c_on[i] : c_ex[i];
@@ -22047,10 +22638,12 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         for (uint8_t i = 0; i < adn && i < adn_max; i++) {
           const char* px = (_prefs.filter_advert_drop_name[i].flags & 0x01) ? "^" : "";
           const char* sx = (_prefs.filter_advert_drop_name[i].flags & 0x02) ? "$" : "";
+          const char* off_s = (_prefs.filter_advert_drop_name[i].flags & FILTER_FLAG_DISABLED)
+                              ? " (off)" : "";
           char line[100];
-          snprintf(line, sizeof(line), "  %u: %s%s%s",
+          snprintf(line, sizeof(line), "  %u: %s%s%s%s",
                    (unsigned)(i+1), px,
-                   _prefs.filter_advert_drop_name[i].pattern, sx);
+                   _prefs.filter_advert_drop_name[i].pattern, sx, off_s);
           acc_line(line);
         }
       }
@@ -22120,9 +22713,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           // damit Leser sieht 'wirkt ueberall'. Mit channel-filter
           // kommt das in der naechsten Zeile.
           bool has_chan = (c_on[i] != 0 || c_ex[i] != 0);
-          char hdr_l[80];
-          snprintf(hdr_l, sizeof(hdr_l), "  %u: %s%s%s",
-                   (unsigned)(i+1), arr[i].scope_name, prof_s,
+          const char* off_s = (arr[i].flags & FILTER_FLAG_DISABLED) ? " (off)" : "";
+          char hdr_l[90];
+          snprintf(hdr_l, sizeof(hdr_l), "  %u: %s%s%s%s",
+                   (unsigned)(i+1), arr[i].scope_name, prof_s, off_s,
                    has_chan ? "" : "  (alle channels)");
           acc_line(hdr_l);
           if (has_chan) {
@@ -22240,6 +22834,7 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         pushCompanionMessage(
           "  remove <idx|name>\n"
           "  list|clear\n"
+          "  disable|enable <idx|name>\n"
           "  set <idx-liste|name>\n"
           "    profile <display|repeat|complete>\n"
           "    | on-channels|exempt-channels\n"
@@ -22395,14 +22990,16 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         sc_act = 2;  // empty -> list
       } else {
         static const CompanionChoice sc_action_choices[] = {
-          { "add",    false },  // 0
-          { "remove", true  },  // 1 destructive
-          { "list",   false },  // 2
-          { "clear",  true  },  // 3 destructive
-          { "set",    false },  // 4 modify existierende Eintraege
+          { "add",     false },  // 0
+          { "remove",  true  },  // 1 destructive
+          { "list",    false },  // 2
+          { "clear",   true  },  // 3 destructive
+          { "set",     false },  // 4 modify existierende Eintraege
+          { "disable", false },  // 5 temporaer aus (Eintrag bleibt)
+          { "enable",  false },  // 6 wieder an
         };
-        sc_act = dispatchToken(p, sc_action_choices, 5,
-                               "add|remove|list|clear|set");
+        sc_act = dispatchToken(p, sc_action_choices, 7,
+                               "add|remove|list|clear|set|disable|enable");
         if (sc_act < 0) return;
       }
       if (sc_act == 2) {  // list
@@ -22420,9 +23017,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           // 145-Byte-Frame-Ueberlauf bei vielen oder langen Channel-Namen
           // (User-Hinweis 2026-06-11). Ohne channel-filter inline-Hinweis.
           bool has_chan = (sc_on_arr[i] != 0 || sc_ex_arr[i] != 0);
-          char hdr[80];
-          snprintf(hdr, sizeof(hdr), "  %u: %s%s%s",
-                   (unsigned)(i+1), sarr[i].scope_name, prof_s,
+          const char* off_s = (sarr[i].flags & FILTER_FLAG_DISABLED) ? " (off)" : "";
+          char hdr[90];
+          snprintf(hdr, sizeof(hdr), "  %u: %s%s%s%s",
+                   (unsigned)(i+1), sarr[i].scope_name, prof_s, off_s,
                    has_chan ? "" : "  (alle channels)");
           pushCompanionMessage(hdr);
           if (has_chan) {
@@ -22518,6 +23116,48 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         char r[80];
         snprintf(r, sizeof(r), "OK - filter scope %s removed (%u verbleibend)",
                  sc_verb, (unsigned)sc_cnt);
+        pushCompanionMessage(r);
+        return;
+      }
+      // sc_act == 5/6 -> disable|enable <idx|scope-name>
+      if (sc_act == 5 || sc_act == 6) {
+        bool do_disable = (sc_act == 5);
+        if (!*p) {
+          pushCompanionMessage(
+            "Usage: filter scope <drop|keep> <disable|enable> <idx|name>");
+          return;
+        }
+        char* endp = NULL;
+        long idx = strtol(p, &endp, 10);
+        int fi = -1;
+        if (endp && endp != p
+            && (*endp == 0 || *endp == ' ' || *endp == '\t')) {
+          if (idx < 1 || (uint32_t)idx > sc_cnt) {
+            char r[80];
+            snprintf(r, sizeof(r), "Index %ld ungueltig (1..%u erlaubt).",
+                     idx, (unsigned)sc_cnt);
+            pushCompanionMessage(r);
+            return;
+          }
+          fi = (int)(idx - 1);
+        } else {
+          const char* a = (p[0] == '#') ? p + 1 : p;
+          size_t alen = 0;
+          while (a[alen] && a[alen] != ' ' && a[alen] != '\t') alen++;
+          for (uint8_t i = 0; i < sc_cnt; i++) {
+            const char* b = (sarr[i].scope_name[0] == '#')
+                            ? sarr[i].scope_name + 1 : sarr[i].scope_name;
+            if (strncasecmp(a, b, alen) == 0 && b[alen] == 0) { fi = i; break; }
+          }
+          if (fi < 0) { pushCompanionMessage("Scope-Name nicht in Liste."); return; }
+        }
+        if (do_disable) sarr[fi].flags |= FILTER_FLAG_DISABLED;
+        else            sarr[fi].flags &= (uint8_t)~FILTER_FLAG_DISABLED;
+        savePrefs();
+        char r[100];
+        snprintf(r, sizeof(r), "OK - filter scope %s %s (idx %d)",
+                 sc_verb, do_disable ? "deaktiviert (off)" : "aktiviert (on)",
+                 fi + 1);
         pushCompanionMessage(r);
         return;
       }
@@ -22862,16 +23502,45 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
             pushCompanionMessage(r);
             return;
           }
-          // Dedup: gleicher name (case-insens, jetzt schon normalisiert)
-          // + gleiche flags
+          // E2-Fix 2026-12-24: Dedup nur bei GLEICHEM Namen + Profil +
+          // Channel-Maske. Bei existierender Scope-Regel wird eine zusaetzliche
+          // on-channel/exempt-channel-Angabe in dieselben Masken gemergt statt
+          // als 'dup' verworfen (User-Usecase: 'filter scope drop add de
+          // on-channel #test' nach '... de on-channel #berlin').
           bool dup = false;
+          bool merged = false;
           for (uint8_t i = 0; i < sc_cnt; i++) {
             if (strcasecmp(sarr[i].scope_name, nm) == 0
                 && (sarr[i].flags & 0x03) == add_profile) {
-              dup = true; break;
+              // Ein (off)-Eintrag wird durch 'add' wieder aktiviert statt
+              // dupliziert zu werden.
+              bool was_off = (sarr[i].flags & FILTER_FLAG_DISABLED) != 0;
+              if (was_off) sarr[i].flags &= (uint8_t)~FILTER_FLAG_DISABLED;
+              if (sc_on_arr[i] == add_on && sc_ex_arr[i] == add_ex) {
+                if (was_off) merged = true;
+                else dup = true;   // exakt identisch (inkl. Channel-Filter)
+              } else {
+                uint64_t old_on = sc_on_arr[i], old_ex = sc_ex_arr[i];
+                if (add_on != 0) {
+                  // restrict/erweitern auf die angegebenen Channels
+                  sc_on_arr[i] = (old_on == 0 && old_ex == 0)
+                                     ? add_on : (old_on | add_on);
+                  sc_ex_arr[i] &= ~sc_on_arr[i];
+                }
+                if (add_ex != 0) {
+                  // global oder vorhandene on-Maske um diese Channels exempten
+                  sc_ex_arr[i] |= add_ex;
+                  if (sc_on_arr[i] != 0) sc_on_arr[i] &= ~add_ex;
+                }
+                if (sc_on_arr[i] != old_on || sc_ex_arr[i] != old_ex || was_off)
+                  merged = true;
+                else dup = true;
+              }
+              break;
             }
           }
           if (dup) { skipped_dup++; continue; }
+          if (merged) { added++; continue; }
           if (sc_cnt >= SC_MAX) { skipped_full++; continue; }
           memset(&sarr[sc_cnt], 0, sizeof(sarr[sc_cnt]));
           memcpy(sarr[sc_cnt].scope_name, nm, nlen);
@@ -23067,9 +23736,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         static const CompanionChoice action_choices[] = {
           { "add", false }, { "remove", true  },
           { "list", false }, { "clear", true  },
+          { "disable", false }, { "enable", false },
         };
-        act_idx = dispatchToken(p, action_choices, 4,
-                                "add|remove|list|clear");
+        act_idx = dispatchToken(p, action_choices, 6,
+                                "add|remove|list|clear|disable|enable");
         if (act_idx < 0) return;
       }
       if (act_idx == 2) {  // list
@@ -23081,9 +23751,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         for (uint8_t i = 0; i < cnt_adv && i < max_adv; i++) {
           const char* px = (arr_adv[i].flags & 0x01) ? "^" : "";
           const char* sx = (arr_adv[i].flags & 0x02) ? "$" : "";
-          char line[80];
-          snprintf(line, sizeof(line), "  %u: %s%s%s",
-                   (unsigned)(i+1), px, arr_adv[i].pattern, sx);
+          const char* off_s = (arr_adv[i].flags & FILTER_FLAG_DISABLED) ? " (off)" : "";
+          char line[90];
+          snprintf(line, sizeof(line), "  %u: %s%s%s%s",
+                   (unsigned)(i+1), px, arr_adv[i].pattern, sx, off_s);
           pushCompanionMessage(line);
         }
         return;
@@ -23110,12 +23781,14 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           pushCompanionMessage("Pattern leer oder zu lang.");
           return;
         }
-        // Duplicate-Check.
+        // Duplicate-Check (Anker-Bits; ein (off)-Eintrag gilt als vorhanden,
+        // aktivierbar via 'enable').
         for (uint8_t i = 0; i < cnt_adv; i++) {
-          if (arr_adv[i].flags == fl
+          if ((arr_adv[i].flags & 0x03) == fl
               && strncmp(arr_adv[i].pattern, pat, pl) == 0
               && arr_adv[i].pattern[pl] == 0) {
-            pushCompanionMessage("Eintrag existiert bereits."); return;
+            pushCompanionMessage("Eintrag existiert bereits "
+                                 "(bei (off): 'enable')."); return;
           }
         }
         memset(&arr_adv[cnt_adv], 0, sizeof(arr_adv[0]));
@@ -23126,39 +23799,40 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         pushCompanionMessage("OK - filter advert drop name add.");
         return;
       }
-      if (act_idx == 1) {  // remove
-        if (!*p) { pushCompanionMessage("Usage: ... remove <pattern|idx>"); return; }
-        char* endp = NULL;
-        long idx = strtol(p, &endp, 10);
-        bool is_idx = (endp && endp != p && (*endp == 0 || *endp == ' '));
-        if (is_idx) {
-          if (idx < 1 || (uint32_t)idx > cnt_adv) {
-            char r[80]; snprintf(r, sizeof(r), "Index ausserhalb 1..%u", (unsigned)cnt_adv);
-            pushCompanionMessage(r); return;
-          }
-          uint8_t rm = (uint8_t)(idx - 1);
-          for (uint8_t i = rm; i + 1 < cnt_adv; i++) arr_adv[i] = arr_adv[i+1];
+      if (act_idx == 1 || act_idx == 4 || act_idx == 5) {
+        // remove / disable / enable: 1-basierter Index ODER Pattern.
+        bool is_remove = (act_idx == 1);
+        bool do_disable = (act_idx == 4);
+        if (!*p) {
+          pushCompanionMessage("Usage: filter advert drop name "
+                               "<remove|disable|enable> <idx|pattern>");
+          return;
+        }
+        int fi = findFilterEntryByArg(arr_adv, cnt_adv, raw_cmd + (p - cmd));
+        if (fi == -2) {
+          char r[80];
+          snprintf(r, sizeof(r), "Index ungueltig (1..%u erlaubt).", (unsigned)cnt_adv);
+          pushCompanionMessage(r); return;
+        }
+        if (fi < 0) { pushCompanionMessage("Pattern nicht in Liste."); return; }
+        uint8_t i = (uint8_t)fi;
+        char r[100];
+        if (is_remove) {
+          for (uint8_t k = i; k + 1 < cnt_adv; k++) arr_adv[k] = arr_adv[k+1];
           memset(&arr_adv[cnt_adv-1], 0, sizeof(arr_adv[0]));
-          cnt_adv--; savePrefs();
-          pushCompanionMessage("OK - entfernt."); return;
+          cnt_adv--;
+          snprintf(r, sizeof(r), "OK - entfernt (idx %u, %u verbleibend)",
+                   (unsigned)(i + 1), (unsigned)cnt_adv);
+        } else {
+          if (do_disable) arr_adv[i].flags |= FILTER_FLAG_DISABLED;
+          else            arr_adv[i].flags &= (uint8_t)~FILTER_FLAG_DISABLED;
+          snprintf(r, sizeof(r), "OK - filter advert drop name %s (idx %u)",
+                   do_disable ? "deaktiviert (off)" : "aktiviert (on)",
+                   (unsigned)(i + 1));
         }
-        uint8_t fl = 0;
-        const char* pat = p;
-        if (*pat == '^') { fl |= 0x01; pat++; }
-        size_t pl = 0;
-        while (pat[pl] && pat[pl] != ' ' && pat[pl] != '\t') pl++;
-        if (pl > 0 && pat[pl - 1] == '$') { fl |= 0x02; pl--; }
-        for (uint8_t i = 0; i < cnt_adv; i++) {
-          if (arr_adv[i].flags == fl
-              && strncmp(arr_adv[i].pattern, pat, pl) == 0
-              && arr_adv[i].pattern[pl] == 0) {
-            for (uint8_t k = i; k + 1 < cnt_adv; k++) arr_adv[k] = arr_adv[k+1];
-            memset(&arr_adv[cnt_adv-1], 0, sizeof(arr_adv[0]));
-            cnt_adv--; savePrefs();
-            pushCompanionMessage("OK - entfernt."); return;
-          }
-        }
-        pushCompanionMessage("Pattern nicht in Liste."); return;
+        savePrefs();
+        pushCompanionMessage(r);
+        return;
       }
       return;
     }
@@ -23407,13 +24081,15 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       act_idx = 2;  // leer == list
     } else {
       static const CompanionChoice action_choices[] = {
-        { "add",    false },  // 0
-        { "remove", true  },  // 1 destructive
-        { "list",   false },  // 2
-        { "clear",  true  },  // 3 destructive
+        { "add",     false },  // 0
+        { "remove",  true  },  // 1 destructive
+        { "list",    false },  // 2
+        { "clear",   true  },  // 3 destructive
+        { "disable", false },  // 4 temporaer aus (Eintrag bleibt)
+        { "enable",  false },  // 5 wieder an
       };
-      act_idx = dispatchToken(p, action_choices, 4,
-                              "add|remove|list|clear");
+      act_idx = dispatchToken(p, action_choices, 6,
+                              "add|remove|list|clear|disable|enable");
       if (act_idx < 0) return;
     }
     if (act_idx == 2) {  // list
@@ -23451,9 +24127,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         if (a_start && a_end) { prefix = "^"; suffix = "$"; }
         else if (a_start)     { prefix = "^"; }
         else if (a_end)       { suffix = "$"; }
-        char hdr[80];
-        snprintf(hdr, sizeof(hdr), "  %u: %s%s%s",
-                 (unsigned)(i + 1), prefix, arr[i].pattern, suffix);
+        const char* off_s = (arr[i].flags & FILTER_FLAG_DISABLED) ? " (off)" : "";
+        char hdr[90];
+        snprintf(hdr, sizeof(hdr), "  %u: %s%s%s%s",
+                 (unsigned)(i + 1), prefix, arr[i].pattern, suffix, off_s);
         emit(hdr);
         // Pro-Pattern channel-filter in eigene Zeile (vermeidet Frame-
         // Ueberlauf bei vielen Channels).
@@ -23553,8 +24230,12 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         bool ap_on = (on_len > 0);
         bool ap_ex = (ex_len > 0);
         if (!ap_on && !ap_ex) {
+          // Huefige Ursache: unquotes Mehrwort-Pattern (2. Wort wird hier als
+          // Modifier fehlgedeutet) -- beide Moeglichkeiten klar benennen.
           pushCompanionMessage(
-            "Nach Pattern nur 'on-channels' oder 'exempt-channels' erlaubt.");
+            "Nach Pattern nur 'on-channel[s]'/\n"
+            "'exempt-channel[s] <liste>' erlaubt.\n"
+            "Leerzeichen im Pattern -> in Quotes setzen.");
           return;
         }
         after_pat += ap_on ? on_len : ex_len;
@@ -23581,12 +24262,16 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         pushCompanionMessage(r);
         return;
       }
-      // Dedup: gleicher Pattern + Flags? case-insensitive analog Match.
+      // Dedup: gleicher Pattern + Anker-Bits? case-insensitive analog Match.
+      // Ein deaktivierter Eintrag gilt als vorhanden ('enable' aktiviert ihn).
       for (uint8_t i = 0; i < cnt; i++) {
-        if (arr[i].flags == flags
+        if ((arr[i].flags & 0x03) == flags
             && strncasecmp(arr[i].pattern, pat, plen) == 0
             && arr[i].pattern[plen] == 0) {
-          pushCompanionMessage("(Pattern bereits in Liste -- skip)");
+          pushCompanionMessage(
+            (arr[i].flags & FILTER_FLAG_DISABLED)
+              ? "(Pattern bereits in Liste, aber (off) -- mit 'enable' aktivieren)"
+              : "(Pattern bereits in Liste -- skip)");
           return;
         }
       }
@@ -23623,26 +24308,26 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       pushCompanionMessage(r);
       return;
     }
-    if (act_idx == 1) {  // remove
-      // (p schon past 'remove' am dispatch)
-      if (!*p) { pushCompanionMessage("Usage: filter ... <drop|keep> remove <pattern|index>"); return; }
-      // Versuche zuerst als Index zu parsen.
-      // User-Wunsch 2026-06-09: Index 1-basiert (Listen-Anzeige zaehlt
-      // auch ab 1). Internal Array-Index = idx-1. Buffer-Underflow-
-      // Schutz: idx muss >=1 sein, idx-1 muss <cnt sein.
-      char* endp = NULL;
-      long idx = strtol(p, &endp, 10);
-      bool looks_like_index = (endp && endp != p
-                               && (*endp == 0 || *endp == ' ' || *endp == '\t'));
-      if (looks_like_index) {
-        if (idx < 1 || (uint32_t)idx > cnt) {
-          char r[80];
-          snprintf(r, sizeof(r), "Index %ld ungueltig (1..%u erlaubt).",
-                   idx, (unsigned)cnt);
-          pushCompanionMessage(r);
-          return;
-        }
-        uint8_t i = (uint8_t)(idx - 1);
+    if (act_idx == 1 || act_idx == 4 || act_idx == 5) {
+      // remove / disable / enable: 1-basierter Index ODER Pattern
+      // (case-insens., mit/ohne Quotes und ^/$ Anker, s. Helper).
+      bool is_remove = (act_idx == 1);
+      bool do_disable = (act_idx == 4);
+      if (!*p) {
+        pushCompanionMessage("Usage: filter ... <remove|disable|enable> <idx|pattern>");
+        return;
+      }
+      int fi = findFilterEntryByArg(arr, cnt, raw_cmd + (p - cmd));
+      if (fi == -2) {
+        char r[80];
+        snprintf(r, sizeof(r), "Index ungueltig (1..%u erlaubt).", (unsigned)cnt);
+        pushCompanionMessage(r);
+        return;
+      }
+      if (fi < 0) { pushCompanionMessage("Pattern nicht in Liste."); return; }
+      uint8_t i = (uint8_t)fi;
+      char r[100];
+      if (is_remove) {
         for (uint8_t j = i; j + 1 < cnt; j++) {
           arr[j] = arr[j+1];
           chan_on[j] = chan_on[j+1];
@@ -23652,58 +24337,24 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         chan_on[cnt-1] = 0;
         chan_ex[cnt-1] = 0;
         cnt--;
-        savePrefs();
-        char r[80];
-        snprintf(r, sizeof(r), "OK - filter %s %s removed idx %ld (%u verbleibend)",
-                 kind, verb, idx, (unsigned)cnt);
-        pushCompanionMessage(r);
-        return;
+        snprintf(r, sizeof(r), "OK - filter %s %s removed idx %u (%u verbleibend)",
+                 kind, verb, (unsigned)(i + 1), (unsigned)cnt);
+      } else {
+        if (do_disable) arr[i].flags |= FILTER_FLAG_DISABLED;
+        else            arr[i].flags &= (uint8_t)~FILTER_FLAG_DISABLED;
+        snprintf(r, sizeof(r), "OK - filter %s %s %s (idx %u)",
+                 kind, verb, do_disable ? "deaktiviert (off)" : "aktiviert (on)",
+                 (unsigned)(i + 1));
       }
-      // Sonst als Pattern-Match. Pattern aus raw_cmd holen (case-
-      // preserving fuer korrekten Vergleich gegen gespeicherte Patterns
-      // -- diese sind case-preserving seit Add-Fix vom 2026-06-09).
-      const char* pat = raw_cmd + (p - cmd);
-      size_t plen = strlen(pat);
-      // trailing whitespace strippen
-      while (plen > 0 && (pat[plen-1] == ' ' || pat[plen-1] == '\t'
-                           || pat[plen-1] == '\r' || pat[plen-1] == '\n')) plen--;
-      if (plen >= 2 && pat[0] == '"' && pat[plen-1] == '"') {
-        pat++; plen -= 2;
-      }
-      uint8_t flags = 0;
-      if (plen > 0 && pat[0] == '^') { flags |= 0x01; pat++; plen--; }
-      if (plen > 0 && pat[plen-1] == '$') { flags |= 0x02; plen--; }
-      // Match case-insensitive (User-Wunsch 2026-06-09: case-insensitive
-      // im Filter -- analog match-Funktion).
-      for (uint8_t i = 0; i < cnt; i++) {
-        if (arr[i].flags == flags
-            && strncasecmp(arr[i].pattern, pat, plen) == 0
-            && arr[i].pattern[plen] == 0) {
-          for (uint8_t j = i; j + 1 < cnt; j++) {
-            arr[j] = arr[j+1];
-            chan_on[j] = chan_on[j+1];
-            chan_ex[j] = chan_ex[j+1];
-          }
-          memset(&arr[cnt-1], 0, sizeof(arr[cnt-1]));
-          chan_on[cnt-1] = 0;
-          chan_ex[cnt-1] = 0;
-          cnt--;
-          savePrefs();
-          char r[80];
-          snprintf(r, sizeof(r), "OK - filter %s %s removed (%u verbleibend)",
-                   kind, verb, (unsigned)cnt);
-          pushCompanionMessage(r);
-          return;
-        }
-      }
-      pushCompanionMessage("Pattern nicht in Liste.");
+      savePrefs();
+      pushCompanionMessage(r);
       return;
     }
     pushCompanionMessage(
       "Usage:\n"
       "  filter sender drop|keep name <action>\n"
       "  filter text   drop|keep      <action>\n"
-      "  <action> = add|remove|list|clear");
+      "  <action> = add|remove|list|clear|disable|enable");
     return;
   }
 
@@ -26221,14 +26872,15 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         // 'ch.hops help' delegiert hierher -> keine Doppel-Strings).
         pushCompanionMessage(
           "ch.hops: per-Channel Repeat-Cap (Group-Msgs).\n"
-          "  ch.hops <name> <clear|off|N>\n"
+          "  ch.hops <name> <clear|off|direct|N>\n"
           "  ch.hops <name> clear -- DIESEN Cap entfernen\n"
-          "  ch.hops status  -- aktive Caps\n"
+          "  ch.hops status|list  -- aktive Caps\n"
           "  ch.hops clear   -- ALLE Caps loeschen");
         pushCompanionMessage(
-          "  clear = Cap entfernen (-> Default/flood_max)\n"
-          "  off   = nicht repeaten\n"
-          "  1..63 = Cap (Drop wenn path_hash > N)");
+          "  clear  = Cap entfernen (-> flood_max)\n"
+          "  off    = nicht repeaten\n"
+          "  direct = nur Hop-0 1x repeaten\n"
+          "  1..63  = Cap (Drop wenn path_hash > N)");
         pushCompanionMessage(
           "  <name> = Channel-Name ODER 'unknown'\n"
           "  'unknown' = Cap fuer nicht-konfigurierte Channels\n"
@@ -27024,7 +27676,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
     // DL9SAU 2026-07-16: flood_max_unknown_chan ueber `set` erreichbar machen
     // (war nur via `ch.hops unknown` -> User verlor es aus den Augen, fehlte in
     // set/get/get all obwohl im backup sichtbar). Semantik wie ch.hops:
-    // follow=CH_HOPS_OFF (->flood_max), off=0 (nicht repeaten), 0..63 Cap.
+    // follow=CH_HOPS_OFF (->flood_max), off=0 (nicht repeaten),
+    // direct=CH_HOPS_DIRECT (nur Hop-0), 0..63 Cap.
     if (strcmp(key, "flood_max_unknown_chan") == 0
         || strcmp(key, "flood.max.unknown.chan") == 0) {
       uint8_t newval;
@@ -27032,9 +27685,14 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         newval = CH_HOPS_OFF;
       } else if (strcmp(value_lc, "off") == 0) {
         newval = 0;
+      } else if (strcmp(value_lc, "direct") == 0) {
+        newval = CH_HOPS_DIRECT;
       } else {
         int v = atoi(value_lc);
-        if (v < 0 || v > 63) { pushCompanionMessage("Wert: 'follow' / 'off' / 0..63."); return; }
+        if (v < 0 || v > 63) {
+          pushCompanionMessage("Wert: 'follow' / 'off' / 'direct' / 0..63.");
+          return;
+        }
         newval = (uint8_t)v;
       }
       _prefs.flood_max_unknown_chan = newval;
@@ -27044,6 +27702,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         snprintf(r, sizeof(r), "OK - flood_max_unknown_chan = follow (-> flood_max = %u)", (unsigned)_prefs.flood_max);
       else if (newval == 0)
         snprintf(r, sizeof(r), "OK - flood_max_unknown_chan = off (nicht repeaten)");
+      else if (newval == CH_HOPS_DIRECT)
+        snprintf(r, sizeof(r), "OK - flood_max_unknown_chan = direct (nur Hop-0, 1x repeaten)");
       else
         snprintf(r, sizeof(r), "OK - flood_max_unknown_chan = %u", (unsigned)newval);
       pushCompanionMessage(r);
@@ -27291,7 +27951,7 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       size_t vlen = strlen(value_lc);
       if (vlen == 0) {
         pushCompanionMessage(
-          "Usage: set ch.hops <name> <follow|off|N>\n"
+          "Usage: set ch.hops <name> <clear|off|direct|N>\n"
           "  Beispiel: set ch.hops Public 3");
         return;
       }
@@ -27303,14 +27963,14 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       size_t tok_start = tok_end;
       while (tok_start > 0 && value_lc[tok_start-1] != ' ' && value_lc[tok_start-1] != '\t') tok_start--;
       if (tok_start == 0) {
-        pushCompanionMessage("Usage: set ch.hops <name> <follow|off|N>");
+        pushCompanionMessage("Usage: set ch.hops <name> <clear|off|direct|N>");
         return;
       }
       // Name: alles vor tok_start (Trailing-WS strippen)
       size_t name_end = tok_start;
       while (name_end > 0 && (value_lc[name_end-1] == ' ' || value_lc[name_end-1] == '\t')) name_end--;
       if (name_end == 0) {
-        pushCompanionMessage("Usage: set ch.hops <name> <follow|off|N>");
+        pushCompanionMessage("Usage: set ch.hops <name> <clear|off|direct|N>");
         return;
       }
       char chname[32];
@@ -27339,19 +27999,22 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       uint8_t new_cap;
       // Wunschliste 39 alignment (2026-06-04); DL9SAU 2026-07-17: 'follow' ->
       // 'clear' (per-channel). Konvention:
-      //   clear = CH_HOPS_OFF (Cap ENTFERNEN -> Default/flood_max; Eintrag weg)
-      //   off   = 0           (explizit nicht repeaten)
-      //   1..63 = expliziter Cap
+      //   clear  = CH_HOPS_OFF    (Cap ENTFERNEN -> Default/flood_max)
+      //   off    = 0              (explizit nicht repeaten, auch 0 alias)
+      //   direct = CH_HOPS_DIRECT (nur path_hash_count == 0 repeaten)
+      //   1..63  = expliziter Cap
       // 'follow' bleibt NUR bei den Skalar-Caps (flood_max_infra/_req_resp/
       // _unknown_chan via set), wo es ein echter Wert ist, keine Loeschung.
       if (strcmp(vtok, "clear") == 0) {
         new_cap = CH_HOPS_OFF;
       } else if (strcmp(vtok, "off") == 0) {
         new_cap = 0;
+      } else if (strcmp(vtok, "direct") == 0) {
+        new_cap = CH_HOPS_DIRECT;
       } else {
         int v = atoi(vtok);
         if (v < 0 || v > 63) {
-          pushCompanionMessage("Wert: 'clear' / 'off' / 0..63.");
+          pushCompanionMessage("Wert: 'clear' / 'off' / 'direct' / 0..63.");
           return;
         }
         new_cap = (uint8_t)v;
@@ -27379,6 +28042,9 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           else if (new_cap == 0)
             snprintf(r, sizeof(r),
               "OK - flood_max_unknown_chan = off (nicht repeaten)");
+          else if (new_cap == CH_HOPS_DIRECT)
+            snprintf(r, sizeof(r),
+              "OK - flood_max_unknown_chan = direct (nur Hop-0, 1x repeaten)");
           else
             snprintf(r, sizeof(r), "OK - flood_max_unknown_chan = %u", (unsigned)new_cap);
           pushCompanionMessage(r);
@@ -27416,6 +28082,9 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           if (new_cap == 0)
             snprintf(r, sizeof(r),
               "OK - ch.hops %s = 0 (ext, nicht repeaten)", chname);
+          else if (new_cap == CH_HOPS_DIRECT)
+            snprintf(r, sizeof(r),
+              "OK - ch.hops %s = direct (ext, nur Hop-0)", chname);
           else
             snprintf(r, sizeof(r),
               "OK - ch.hops %s = %u (ext, nicht abonniert)", chname, (unsigned)new_cap);
@@ -27455,6 +28124,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         snprintf(r, sizeof(r), "OK - ch.hops %s = clear (Cap entfernt -> Default)", ch.name);
       else if (new_cap == 0)
         snprintf(r, sizeof(r), "OK - ch.hops %s = off (nicht repeaten)", ch.name);
+      else if (new_cap == CH_HOPS_DIRECT)
+        snprintf(r, sizeof(r), "OK - ch.hops %s = direct (nur Hop-0, 1x repeaten)", ch.name);
       else
         snprintf(r, sizeof(r), "OK - ch.hops %s = %u", ch.name, (unsigned)new_cap);
       pushCompanionMessage(r);
@@ -27780,6 +28451,11 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
       else if (strcmp(value_lc,"2")==0 || strcmp(value_lc,"time-only")==0 || strcmp(value_lc,"time")==0)    snprintf(c,sizeof(c),"gps profile time-only");
       else { pushCompanionMessage("gps_profile: 0=full,1=position-only,2=time-only"); return; }
       handleCompanionCommand(c); return;
+    }
+    if (strcmp(key, "gps_power_mode") == 0 || strcmp(key, "gps.power.mode") == 0) {
+      if (strcmp(value_lc,"0")==0 || strcmp(value_lc,"cycle")==0)      { handleCompanionCommand("gps power cycle"); return; }
+      if (strcmp(value_lc,"1")==0 || strcmp(value_lc,"always-on")==0)  { handleCompanionCommand("gps power always-on"); return; }
+      pushCompanionMessage("gps_power_mode: 0=cycle, 1=always-on"); return;
     }
     if (strcmp(key, "gps_lead_secs") == 0) {
       long v = atol(value_lc);
@@ -28129,6 +28805,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
           else if (_prefs.flood_max_unknown_chan == 0)
             snprintf(tmp, sizeof(tmp),
               "  flood_max_unknown_chan = off (default: follow)");
+          else if (_prefs.flood_max_unknown_chan == CH_HOPS_DIRECT)
+            snprintf(tmp, sizeof(tmp),
+              "  flood_max_unknown_chan = direct (nur Hop-0, default: follow -> %u)",
+              (unsigned)_prefs.flood_max);
           else
             snprintf(tmp, sizeof(tmp),
               "  flood_max_unknown_chan = %u (default: follow -> flood_max = %u)",
@@ -28207,6 +28887,10 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
     else if (strcmp(key, "autoadd_config") == 0)    snprintf(r, sizeof(r), "autoadd_config = %u", (unsigned)_prefs.autoadd_config);
     else if (strcmp(key, "autoadd_max_hops") == 0)  snprintf(r, sizeof(r), "autoadd_max_hops = %u", (unsigned)_prefs.autoadd_max_hops);
     else if (strcmp(key, "gps_interval") == 0)      snprintf(r, sizeof(r), "gps_interval = %u", (unsigned)_prefs.gps_interval);
+    else if (strcmp(key, "gps_power_mode") == 0
+             || strcmp(key, "gps.power.mode") == 0)
+      snprintf(r, sizeof(r), "gps_power_mode = %u (%s)", (unsigned)_prefs.gps_power_mode,
+               _prefs.gps_power_mode == 1 ? "always-on" : "cycle");
     else if (strcmp(key, "telemetry_mode_base") == 0) snprintf(r, sizeof(r), "telemetry_mode_base = %u", (unsigned)_prefs.telemetry_mode_base);
     else if (strcmp(key, "telemetry_mode_loc") == 0) snprintf(r, sizeof(r), "telemetry_mode_loc = %u", (unsigned)_prefs.telemetry_mode_loc);
     else if (strcmp(key, "telemetry_mode_env") == 0) snprintf(r, sizeof(r), "telemetry_mode_env = %u", (unsigned)_prefs.telemetry_mode_env);
@@ -28397,6 +29081,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
         snprintf(r, sizeof(r), "flood_max_unknown_chan = follow (-> flood_max = %u)", (unsigned)_prefs.flood_max);
       else if (_prefs.flood_max_unknown_chan == 0)
         snprintf(r, sizeof(r), "flood_max_unknown_chan = off (nicht repeaten)");
+      else if (_prefs.flood_max_unknown_chan == CH_HOPS_DIRECT)
+        snprintf(r, sizeof(r), "flood_max_unknown_chan = direct (nur Hop-0, 1x repeaten)");
       else
         snprintf(r, sizeof(r), "flood_max_unknown_chan = %u (default: follow -> flood_max = %u)",
                  (unsigned)_prefs.flood_max_unknown_chan, (unsigned)_prefs.flood_max);
@@ -28488,6 +29174,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
                      (unsigned)_prefs.flood_max);
           else if (cap == 0)
             snprintf(r, sizeof(r), "ch.hops unknown = off (nicht repeaten)");
+          else if (cap == CH_HOPS_DIRECT)
+            snprintf(r, sizeof(r), "ch.hops unknown = direct (nur Hop-0, 1x repeaten)");
           else
             snprintf(r, sizeof(r), "ch.hops unknown = %u", (unsigned)cap);
         } else {
@@ -28507,6 +29195,8 @@ void MyMesh::handleCompanionCommand(const char* cmd) {
               snprintf(r, sizeof(r), "ch.hops %s = follow (kein Cap)", ch.name);
             else if (cap == 0)
               snprintf(r, sizeof(r), "ch.hops %s = off (nicht repeaten)", ch.name);
+            else if (cap == CH_HOPS_DIRECT)
+              snprintf(r, sizeof(r), "ch.hops %s = direct (nur Hop-0, 1x repeaten)", ch.name);
             else
               snprintf(r, sizeof(r), "ch.hops %s = %u", ch.name, (unsigned)cap);
           }
@@ -30256,6 +30946,7 @@ cron_add_direct:
       pushCompanionMessage(
         "weitere:\n"
         "  scope use       -- Sende-Hierarchie\n"
+        "  scope channel   -- no-scope direct|flood\n"
         "  scope repeater  -- Policy/allowlist\n"
         "  scope list      -- Registry\n"
         "  scope <name>    = Details");
@@ -32128,11 +32819,14 @@ void MyMesh::pushDebugLog(const char* fmt, ...) {
   // Anti-Interleaving (User-Bug 2026-06-11): waehrend einer aktiven
   // Serial-CLI-Dispatch wuerde Trace-Output sich mit unserem CLI-Text
   // im selben Serial-Stream vermengen. Skip Serial-Trace solange
-  // _serial_cli_active gesetzt ist; BLE-Frame-Trace bleibt erhalten.
+  // _serial_cli_active oder _app_terminal_dispatch gesetzt ist; BLE-Frame-
+  // Trace bleibt erhalten.
 #if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
-  if ((_prefs.log_flags & 0x01) && Serial && !_serial_cli_active && !_app_mode) {
+  if ((_prefs.log_flags & 0x01) && Serial && !_serial_cli_active
+      && !_app_mode && !_app_terminal_dispatch) {
 #else
-  if ((_prefs.log_flags & 0x01) && !_serial_cli_active && !_app_mode) {
+  if ((_prefs.log_flags & 0x01) && !_serial_cli_active
+      && !_app_mode && !_app_terminal_dispatch) {
 #endif
     // CRLF-Expansion in lokalen Buffer, dann EIN einzelner Serial.write
     // statt zeichenweise. Hintergrund (User-Erkenntnis 2026-06-02):
@@ -32249,6 +32943,16 @@ void MyMesh::computeScopeLabel(const mesh::Packet* pkt,
                                char* scope_buf, size_t scope_buf_sz) const {
   const char* sc_name = pkt->hasTransportCodes() ? lookupRegionByTransportCode(pkt) : NULL;
   buildScopeLabel(sc_name, pkt->hasTransportCodes(), scope_h, scope_buf, scope_buf_sz);
+}
+
+void MyMesh::formatScopeTrace(const mesh::Packet* pkt, char* buf, size_t buf_sz) const {
+  if (!pkt->hasTransportCodes()) {
+    snprintf(buf, buf_sz, "no");
+    return;
+  }
+  const char* sc_name = lookupRegionByTransportCode(pkt);
+  if (sc_name && sc_name[0]) snprintf(buf, buf_sz, "#%s", sc_name);
+  else                      snprintf(buf, buf_sz, "#?");
 }
 
 // To check if there is pending work

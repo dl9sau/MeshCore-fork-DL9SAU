@@ -2951,3 +2951,28 @@ Verifiziert (frueher):
 Alle Builds clean, keine Warnings im modifizierten Code.
 
 ================================================================================
+
+================================================================================
+v1.19.0-DL9SAU (Migration 1.17.1 -> 1.19.0 abgeschlossen, 24. Dez 2026)
+================================================================================
+- Upstream-Basis auf v1.19.0 (a2921870) gehoben: CommonCLI, CommonRadioPrefs,
+  CommonGpsPrefs, BaseChatMesh, TxtDataHelpers, AdvertDataHelpers,
+  simple_repeater, UI/Interface-Manager (1:1 upstream), eigene DL9SAU-Features
+  in CompanionNodePrefs.h/MyMesh.*/DataStore.* erhalten.
+- App-Befehlsfenster (CMD_RUN_CLI_COMMAND): 'help'/'?'/'help set' im Reply-Pfad;
+  Prefs-Schreiben aus CLI-Kommandos verzögert in loop() (kein LittleFS im
+  BLE-Callback), clearDirty() nach savePrefs() verhindert Dauer-Rewrites.
+- Stabilitaet: StrHelper::ftoa()/ftoa3() ohne ltoa()/Float-Bit-Shifts;
+  'gps'-Status nutzt LastFix-Snapshot; DataStore::savePrefs() atomar ohne
+  destruktiven Fallback (Settings bleiben bei WDT/Absturz erhalten).
+- GPS: CommonGpsPrefs::apply() mit State-Change-Guard, applyGpsPrefs() beim
+  Boot wieder aktiv (T1000-E/Airoha-Boot-Hang vermieden).
+- messages_append_scope_to_name Default OFF bei Fresh-Install (bestehende
+  Config unveraendert); 'filter scope ... add' merged Channel-Masken statt dup.
+- App-Terminal-Ausgabe (CMD_RUN_CLI_COMMAND) bleibt ausschliesslich im
+  App-Terminal (RESP_CODE_CLI_REPLY): pushCompanionMessage-/traceCompanion-
+  Seiteneffekte und CLI_CMD_TRACE werden waehrend des Dispatch in den Reply
+  umgeleitet, kein USB-Serial-Trace und kein $companion-Channel-Output;
+  pushDebugLog unterdrueckt Serial-Output waehrend des App-Terminal-Dispatch.
+- Version: v1.19.0-DL9SAU.geee (20-Byte-Wire-safe).
+- Builds: t1000e_companion_radio_ble, heltec_v4_r8_repeater SUCCESS.

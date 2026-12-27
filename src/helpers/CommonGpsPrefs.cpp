@@ -49,7 +49,14 @@ bool CommonGpsPrefs::apply(SensorManager& sensors) const {
   uint32_t first_fix;
   if (getFirstFixTimeout(first_fix)) location->setFirstFixTimeout(first_fix);
   location->setGpsPeriod(getGpsPeriod());
-  location->setGpsOn(isGpsEnabled());
+  const bool want = isGpsEnabled();
+  if (want) {
+    if (!location->isGpsOn()) location->setGpsOn(true);
+  } else if (location->isGpsOn()) {
+    // Only stop when GPS was actually on; avoids unnecessary Airoha stop()/UART
+    // backup-sleep sequence on boot when GPS is already disabled (T1000-E hang).
+    location->setGpsOn(false);
+  }
   return true;
 }
 
@@ -103,9 +110,13 @@ bool CommonGpsPrefs::handleCommand(const char* command, SensorManager& sensors, 
       }
       char fix[32];
       if (location->hasValidFix()) {
+        const auto lf = location->getLastFix();
         char age[12];
         formatDuration(age, sizeof(age), location->getLastFixAge());
-        snprintf(fix, sizeof(fix), "%ld sats %s ago", location->satellitesCount(), age);
+        // Prefer last-fix snapshot (no live NMEA parser access) to keep
+        // status replies side-effect-free on constrained GPS backends.
+        const long sats = lf.valid ? (long)lf.satellites : location->satellitesCount();
+        snprintf(fix, sizeof(fix), "%ld sats %s ago", sats, age);
       } else {
         strcpy(fix, "no fix");
       }

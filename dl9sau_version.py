@@ -63,7 +63,8 @@ build_time = datetime.now().strftime("%H:%M")                 # 5 chars (CLI onl
 # Mit git_hash[:3] (Prefix) sehen wir die gleichen 3 Chars auch wenn
 # wir das full hash sehen (24e52ef1... -> 24e). Direkt vergleichbar
 # mit 'git log --oneline'.
-firmware_version = "v1.17.1-DL9SAU.g{}".format(git_hash[:3] if git_hash != "nogit" else "000")
+base_version = _base_version(env["PROJECT_DIR"])
+firmware_version = "{}.g{}".format(base_version, git_hash[:3] if git_hash != "nogit" else "000")
 
 # Use CPPDEFINES with the value already quoted so SCons/gcc see it as a
 # proper string literal. Plain BUILD_FLAGS '-DFOO=\\"bar\\"' gets the

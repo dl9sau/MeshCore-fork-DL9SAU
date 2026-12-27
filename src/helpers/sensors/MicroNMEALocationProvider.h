@@ -72,6 +72,18 @@ class MicroNMEALocationProvider : public LocationProvider {
         const size_t n = strlen(id);
         return n >= 3 && strcmp(id + n - 3, "GSA") == 0;
     }
+    // Plausibility layer above the NMEA fix-status flag (RMC 'A'): a receiver
+    // can report a fix while delivering corrupt coordinates (e.g. lon=-1041.96
+    // from a malformed Airoha sentence or UART noise). Reject those before they
+    // become _lastFix / hasValidFix() and get copied into node_lat/lon & prefs.
+    // Time sync (updateTime()) is intentionally unaffected: it uses
+    // nmea.isValid() and getTimestamp() directly, so valid GPS time still works
+    // without a plausible position.
+    static bool plausibleFixCoords(long lat, long lon) {
+        return lat >= -90000000L && lat <= 90000000L
+            && lon >= -180000000L && lon <= 180000000L
+            && !(lat == 0 && lon == 0);
+    }
     // $--GSA,<mode A/M>,<fix 1/2/3>,...
     void parseGsa(const char* s) {
         s = strchr(s, ',');
@@ -125,6 +137,7 @@ class MicroNMEALocationProvider : public LocationProvider {
         // only store a fix when the snapshot is coherent (sats > 0).
         // Returns true if the fix was accepted (stored, or kept out by a recent 3D fix).
         if (nmea.getNumSatellites() == 0) return false;
+        if (!plausibleFixCoords(nmea.getLatitude(), nmea.getLongitude())) return false;
 #ifdef GPS_GUARD
         // only plausible, stable fixes become the last fix (position, telemetry, time sync)
         if (!_guard.acceptFix(nmea.getLatitude(), nmea.getLongitude(), nmea.getNumSatellites(),

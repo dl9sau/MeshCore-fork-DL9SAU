@@ -620,8 +620,20 @@ protected:
 public:
   // DL9SAU: keep legacy savePrefs (DataStore persists lat/lon separately).
   void savePrefs() {
+    _prefs_save_pending = false;
     _store->savePrefs(_prefs, sensors.node_lat, sensors.node_lon);
+    // Ohne clearDirty() bleibt radio/gps.isDirty() bis zum Reboot true,
+    // sodass jeder weitere get freq / gps-Read erneut ~5KB LittleFS schreibt
+    // (Blockieren des loop()-Tasks -> WDT-Risiko).
+    _prefs.clearDirty();
   }
+
+  // 2026-12-24: CLI-Kommandos koennen aus dem BLE-Frame-Callback kommen.
+  // LittleFS-Schreiben (~5KB) dort blockiert den SoftDevice/loop-Task und
+  // kann BLE-Supervision/WDT reissen. Solche Commands merken sich nur den
+  // Bedarf; der eigentliche Write passiert im naechsten loop()-Tick.
+  void requestSavePrefs() { _prefs_save_pending = true; }
+  void flushPendingPrefsSave() { if (_prefs_save_pending) savePrefs(); }
 
   // Wunschliste 53 (2026-06-14): main.cpp meldet beim Boot die Reset-
   // Reason (Plattform-spezifisch ausgelesen, einheitlich gemappt).
@@ -736,6 +748,9 @@ private:
   // loest auf + ruft das hier; Aufrufer die sc_name schon haben rufen direkt.
   void buildScopeLabel(const char* sc_name, bool has_transport_codes,
                        uint32_t& scope_h, char* scope_buf, size_t scope_buf_sz) const;
+  // DL9SAU 2026-12-22: einheitliches Scope-Format fuer Trace-Logs:
+  //   "#<name>" = bekannter Scope, "#?" = scoped aber unbekannt, "no" = kein Scope.
+  void formatScopeTrace(const mesh::Packet* pkt, char* buf, size_t buf_sz) const;
   // DL9SAU 2026-07-17 (resolve-once Phase 2): pro Paket vom Decode-Callback
   // (onChannelMessageRecv/onChannelDataRecv -- laeuft VOR allowPacketForward)
   // gesetzt, im Forward wiederverwendet. Reset pro Paket in filterRecvFloodPacket.
@@ -1043,7 +1058,7 @@ private:
   // Prompt-Pending: erkennt wenn BR-Restore oder CLI-Rescue Serial
   // uebernommen hat; emittiert "> " erst wenn sie wieder fertig sind.
   bool     _serial_cli_prompt_pending = false;
-  char     _serial_cli_buf[200];
+  char     _serial_cli_buf[280];  // 'send' mit Quotes + \\n-Escapes
   uint16_t _serial_cli_pos = 0;
   void serialCliLoop();
   // Effektiver CLI-on-Status: persist || temp.
@@ -1145,6 +1160,10 @@ private:
   size_t _admin_reply_used = 0;
   bool   _admin_capture_active = false;
   bool   _admin_capture_truncated = false;
+  // DL9SAU 2026-12-24: TRUE waehrend CMD_RUN_CLI_COMMAND (App-Terminal).
+  // Unterdrueckt USB-Serial-Debug-Output, damit die Ausgabe eines
+  // App-Terminal-Befehls ausschliesslich im App-Terminal landet.
+  bool   _app_terminal_dispatch = false;
   // Guest-Mode: read-only Befehle erlaubt. Lese-Whitelist als Liste
   // von Prefix-Tokens; wird beim REQ_TYPE_ADMIN_CMD-Handler konsultiert.
   bool isAdminCmdAllowedForGuest(const char* cmd) const;
@@ -1344,7 +1363,7 @@ private:
   double   _cli_ping_rssi_sum = 0, _cli_ping_rssi_sq = 0;
   double   _cli_ping_rssi_min = 0, _cli_ping_rssi_max = 0;
   // 2026-07-07: CLI Last-Cmd Recall via '!!' (unix shell style).
-  char _cli_last_cmd[128] = {0};
+  char _cli_last_cmd[280] = {0};
   // 2026-07-07: Einheitliche Regions-Result-Ausgabe (4 Sites konsolidiert).
   void pushRegionsResult(const uint8_t* pubkey32, const char* name,
                          const uint8_t* csv, size_t csv_len);
@@ -1394,6 +1413,18 @@ private:
   };
   static const int RESEND_COALESCE_N = 16;
   ResendCoalesce _resend_coalesce[RESEND_COALESCE_N] = {};
+  // DL9SAU 2026-12-22: separater Echo-Channel-Cache, der das
+  // dropCoalesceByConfirm ueberlebt. Der erste Echo loescht den Coalesce-
+  // Eintrag; weitere Repeat-Echos (hop=2..N, sekunden spaeter) brauchen
+  // weiterhin den exakten Channel-Index aus confirm_key (calcShortHash),
+  // sonst greift der mehrdeutige 1-Byte hash[0]-Fallback (#local-Fehllabel).
+  struct EchoChannelRecord {
+    uint32_t      confirm_key;
+    int8_t        ch_idx;
+    unsigned long at_millis;
+  };
+  static const int ECHO_CHANNEL_N = 8;
+  EchoChannelRecord _echo_channels[ECHO_CHANNEL_N] = {};
   // Gibt den zu nutzenden Timestamp zurueck. Bei DM (attempt != nullptr)
   // wird *attempt bei einem Coalesce-Treffer hochgezaehlt.
   uint32_t resendCoalesce(bool is_dm, uint32_t key_hash, uint32_t text_hash,
@@ -1414,6 +1445,7 @@ private:
   uint32_t _active_ble_pin;
   bool _iter_started;
   bool _cli_rescue;
+  bool _prefs_save_pending;
   bool send_unscoped;   // force un-scoped flood (instead of using send_scope)
   char cli_command[80];
   char reply_buf[166];

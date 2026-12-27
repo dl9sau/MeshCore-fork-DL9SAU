@@ -350,6 +350,22 @@ void DataStore::loadPrefsInt(const char *filename, NodePrefs& _prefs, double& no
     file.read(pad, 4);                                                                     // 36
     file.read((uint8_t *)&node_lat, sizeof(node_lat));                                     // 40
     file.read((uint8_t *)&node_lon, sizeof(node_lon));                                     // 48
+    // Plausibilitaets-Guard beim Laden: /new_prefs wird als rohes Double-Paar
+    // gelesen (kein Magic/CRC). Korruptes Backup (z.B. -93 / -1041.96 aus einer
+    // frueheren FS-Korruption) lief sonst ungefiltert in sensors.node_lat/lon,
+    // App-Anzeige, Advert-Pos und _adv_prefs_* (set lat/lon und Live-Fix haben
+    // bereits Range-Checks, der Load-Pfad hatte keinen). NaN/Inf fallen durch
+    // den Vergleich raus; 0,0 ist der gueltige "unbekannt"-Zustand.
+    if (!(node_lat >= -90.0 && node_lat <= 90.0
+          && node_lon >= -180.0 && node_lon <= 180.0)) {
+#if defined(NRF52_PLATFORM) && defined(NRF52_BOOT_TRACE)
+      Serial.printf("# [T1000-E diag] LP6b bogus prefs pos %.2f, %.2f -> 0,0\r\n",
+                    (double)node_lat, (double)node_lon);
+      Serial.flush();
+#endif
+      node_lat = 0.0;
+      node_lon = 0.0;
+    }
     file.read((uint8_t *)&_prefs.freq, sizeof(_prefs.freq));                               // 56
     file.read((uint8_t *)&_prefs.sf, sizeof(_prefs.sf));                                   // 60
     file.read((uint8_t *)&_prefs.cr, sizeof(_prefs.cr));                                   // 61
@@ -434,7 +450,7 @@ void DataStore::loadPrefsInt(const char *filename, NodePrefs& _prefs, double& no
     file.read((uint8_t *)&_prefs.flood_max_unscoped_companions,
               sizeof(_prefs.flood_max_unscoped_companions));
     // Reise-Wunsch 2026-06-08: messages_append_scope_to_name. Bei alten
-    // Files liefert file.read 0 Bytes -> Pre-Init in begin() (default 1).
+    // Files liefert file.read 0 Bytes -> Pre-Init in begin() (default 0).
     file.read((uint8_t *)&_prefs.messages_append_scope_to_name,
               sizeof(_prefs.messages_append_scope_to_name));
     // Reise-Wunsch 2026-06-09 (Wunschliste 52): admin/guest passwords.
@@ -992,16 +1008,14 @@ void DataStore::savePrefs(const NodePrefs& _prefs, double node_lat, double node_
     ok = _fs->rename(TMP, REAL);   // littlefs: atomar, ersetzt existierende
   }
   if (!ok) {
-    // Write unvollstaendig oder rename gescheitert (FS voll o.ae.) -> tmp weg,
-    // Direkt-Write in die echte Datei wie frueher. openWrite(REAL) gibt den
-    // alten 8KB-Block frei -> genug Platz fuer den Direkt-Write (best guess).
+    // 2026-12-24: KEIN Direkt-Write-Fallback auf REAL mehr! openWrite(REAL)
+    // loescht die alte Datei ZUERST -- bei WDT/Absturz waehrend des Schreibens
+    // waren danach ALLE Settings weg (vom User mehrfach beobachtet). Stattdessen
+    // nur tmp entfernen und die letzte gueltige /new_prefs unangetastet lassen.
     _fs->remove(TMP);
-    File f = openWrite(_fs, REAL);
-    if (f) {
-      CountingWriter cw{ f, true };
-      writeBody(cw);
-      f.close();
-    }
+#if defined(NRF52_PLATFORM) && defined(NRF52_BOOT_TRACE)
+    Serial.println("# [T1000-E diag] savePrefs FAILED, /new_prefs kept");
+#endif
   }
 }
 
